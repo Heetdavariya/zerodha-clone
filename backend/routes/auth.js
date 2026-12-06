@@ -1,113 +1,229 @@
 const express = require("express");
-const router = express.Router();
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
-const Holding = require("../models/Holding");
-const Position = require("../models/Position");
-const Watchlist = require("../models/Watchlist");
 const { verifyToken } = require("../middleware/auth");
+const { authLimiter, passwordChangeLimiter } = require("../middleware/rateLimiters");
+const {
+  validateName,
+  validateEmail,
+  validatePhone,
+  validatePassword,
+} = require("../utils/validation");
 
-// Helper: generate JWT
-const generateToken = (user) =>
-  jwt.sign({ id: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: "7d" });
+const router = express.Router();
+
+const DUMMY_BCRYPT_HASH = "$2a$12$C6UzMDM.H6dfI/f/IKcEeO6rV6m8aKQf5oQ9o6f2vU8pM5sV1qW2e";
+
+function generateToken(user) {
+  return jwt.sign(
+    { id: String(user._id), tokenVersion: user.tokenVersion ?? 0 },
+    process.env.JWT_SECRET,
+    { algorithm: "HS256", expiresIn: "7d" }
+  );
+}
 
 // POST /api/auth/signup
-router.post("/signup", async (req, res) => {
+router.post("/signup", authLimiter, async (req, res, next) => {
   try {
-    const { name, email, password, phone } = req.body;
-    if (!name || !email || !password)
-      return res.status(400).json({ message: "Name, email and password are required." });
+    const { name, email, password, phone } = req.body || {};
 
-    const existing = await User.findOne({ email });
-    if (existing)
-      return res.status(409).json({ message: "An account with this email already exists." });
+    const errors = {};
+    const nameRes = validateName(name);
+    if (nameRes.error) errors.name = nameRes.error;
 
-    const hashed = await bcrypt.hash(password, 12);
-    const user = await User.create({ name, email, password: hashed, phone: phone || "" });
+    const emailRes = validateEmail(email);
+    if (emailRes.error) errors.email = emailRes.error;
+
+    const phoneRes = validatePhone(phone);
+    if (phoneRes.error) errors.phone = phoneRes.error;
+
+    const pwRes = validatePassword(password, "Password");
+    if (pwRes.error) errors.password = pwRes.error;
+
+    if (Object.keys(errors).length > 0) {
+      return res.status(400).json({
+        message: Object.values(errors)[0],
+        errors,
+      });
+    }
+
+    const existing = await User.findOne({ email: emailRes.value }).select("_id");
+    if (existing) {
+      return res.status(409).json({
+        message: "An account with this email already exists.",
+        errors: { email: "An account with this email already exists." },
+      });
+    }
+
+    const hashedPassword = await bcrypt.hash(pwRes.value, 12);
+    const user = await User.create({
+      name: nameRes.value,
+      email: emailRes.value,
+      password: hashedPassword,
+      phone: phoneRes.value,
+      role: "user",
+      fundsPaise: 0,
+      reservedFundsPaise: 0,
+      tokenVersion: 0,
+    });
 
     const token = generateToken(user);
-    res.status(201).json({
+    return res.status(201).json({
       message: "Account created successfully!",
       token,
-      user: { id: user._id, name: user.name, email: user.email, role: user.role },
+      user: user.toSafeObject(),
     });
   } catch (err) {
-    console.error("Signup error:", err);
-    res.status(500).json({ message: "Server error. Please try again." });
+    if (err.code === 11000) {
+      return res.status(409).json({
+        message: "An account with this email already exists.",
+        errors: { email: "An account with this email already exists." },
+      });
+    }
+    return next(err);
   }
 });
 
 // POST /api/auth/login
-router.post("/login", async (req, res) => {
+router.post("/login", authLimiter, async (req, res, next) => {
   try {
-    const { email, password } = req.body;
-    if (!email || !password)
-      return res.status(400).json({ message: "Email and password are required." });
+    const { email, password } = req.body || {};
+    const emailRes = validateEmail(email);
 
-    const user = await User.findOne({ email });
-    if (!user)
+    if (emailRes.error || typeof password !== "string" || !password) {
+      return res.status(400).json({ message: "Valid email and password are required." });
+    }
+
+    const user = await User.findOne({ email: emailRes.value }).select("+password");
+    const hashToCompare = user ? user.password : DUMMY_BCRYPT_HASH;
+    const match = await bcrypt.compare(password, hashToCompare);
+
+    if (!user || !match) {
       return res.status(401).json({ message: "Invalid email or password." });
+    }
 
-    if (!user.isActive)
-      return res.status(403).json({ message: "Your account has been deactivated. Contact support." });
-
-    const match = await bcrypt.compare(password, user.password);
-    if (!match)
-      return res.status(401).json({ message: "Invalid email or password." });
+    if (!user.isActive) {
+      return res.status(403).json({
+        message: "Your account has been deactivated. Contact support.",
+      });
+    }
 
     user.lastLogin = new Date();
     await user.save();
 
     const token = generateToken(user);
-    res.json({
+    return res.json({
       message: "Login successful!",
       token,
-      user: { id: user._id, name: user.name, email: user.email, role: user.role },
+      user: user.toSafeObject(),
     });
   } catch (err) {
-    console.error("Login error:", err);
-    res.status(500).json({ message: "Server error. Please try again." });
+    return next(err);
+  }
+});
+
+// POST /api/auth/logout — invalidates active tokens for this user
+router.post("/logout", verifyToken, async (req, res, next) => {
+  try {
+    await User.findByIdAndUpdate(req.user._id, { $inc: { tokenVersion: 1 } });
+    return res.json({ message: "Logged out successfully." });
+  } catch (err) {
+    return next(err);
   }
 });
 
 // GET /api/auth/me — get current user profile
 router.get("/me", verifyToken, async (req, res) => {
-  res.json({ user: req.user });
+  return res.json({ user: req.user.toSafeObject() });
 });
 
-// PUT /api/auth/profile — update profile
-router.put("/profile", verifyToken, async (req, res) => {
+// PUT /api/auth/profile — update profile (allowlisted fields only)
+router.put("/profile", verifyToken, async (req, res, next) => {
   try {
-    const { name, phone } = req.body;
+    const { name, phone } = req.body || {};
+    const errors = {};
+
+    const nameRes = validateName(name);
+    if (nameRes.error) errors.name = nameRes.error;
+
+    const phoneRes = validatePhone(phone);
+    if (phoneRes.error) errors.phone = phoneRes.error;
+
+    if (Object.keys(errors).length > 0) {
+      return res.status(400).json({
+        message: Object.values(errors)[0],
+        errors,
+      });
+    }
+
     const user = await User.findByIdAndUpdate(
       req.user._id,
-      { name, phone },
+      { name: nameRes.value, phone: phoneRes.value },
       { new: true, runValidators: true }
-    ).select("-password");
-    res.json({ message: "Profile updated.", user });
+    );
+    if (!user) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    return res.json({ message: "Profile updated.", user: user.toSafeObject() });
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
 // PUT /api/auth/change-password
-router.put("/change-password", verifyToken, async (req, res) => {
+router.put("/change-password", verifyToken, passwordChangeLimiter, async (req, res, next) => {
   try {
-    const { currentPassword, newPassword } = req.body;
-    if (!currentPassword || !newPassword)
-      return res.status(400).json({ message: "Both current and new password required." });
+    const { currentPassword, newPassword } = req.body || {};
+    const errors = {};
 
-    const user = await User.findById(req.user._id);
+    if (typeof currentPassword !== "string" || !currentPassword) {
+      errors.currentPassword = "Current password is required.";
+    }
+    const newPwRes = validatePassword(newPassword, "New password");
+    if (newPwRes.error) {
+      errors.newPassword = newPwRes.error;
+    }
+
+    if (Object.keys(errors).length > 0) {
+      return res.status(400).json({
+        message: Object.values(errors)[0],
+        errors,
+      });
+    }
+
+    if (currentPassword === newPwRes.value) {
+      return res.status(400).json({
+        message: "New password must be different from your current password.",
+        errors: { newPassword: "New password must be different from your current password." },
+      });
+    }
+
+    const user = await User.findById(req.user._id).select("+password");
+    if (!user) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
     const match = await bcrypt.compare(currentPassword, user.password);
-    if (!match)
-      return res.status(401).json({ message: "Current password is incorrect." });
+    if (!match) {
+      return res.status(401).json({
+        message: "Current password is incorrect.",
+        errors: { currentPassword: "Current password is incorrect." },
+      });
+    }
 
-    user.password = await bcrypt.hash(newPassword, 12);
+    user.password = await bcrypt.hash(newPwRes.value, 12);
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
     await user.save();
-    res.json({ message: "Password updated successfully." });
+
+    const token = generateToken(user);
+    return res.json({
+      message: "Password updated successfully.",
+      token,
+    });
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 

@@ -1,30 +1,23 @@
-const express = require("express");
+require("dotenv").config();
 const http = require("http");
 const { Server } = require("socket.io");
 const mongoose = require("mongoose");
-const cors = require("cors");
-require("dotenv").config();
+const { validateEnv } = require("./config/env");
+const { createApp } = require("./app");
 
-const app = express();
+const config = validateEnv();
+const app = createApp({ allowedOrigins: config.allowedOrigins });
 const server = http.createServer(app);
 
-// ── ALLOWED ORIGINS ───────────────────────────────────────
-const allowedOrigins = [
-  "http://localhost:5173",
-  "http://localhost:3000",
-  ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
-];
-
-// ── SOCKET.IO SETUP ───────────────────────────────────────
 const io = new Server(server, {
   cors: {
-    origin: allowedOrigins,
+    origin: config.allowedOrigins,
     methods: ["GET", "POST"],
     credentials: true,
   },
 });
 
-// ── BASE STOCK PRICES ─────────────────────────────────────
+// ── BASE STOCK PRICES (migrated to services/marketEngine in next milestone) ──
 const stockPrices = {
   RELIANCE: 2450.75, TCS: 3820.50, INFY: 1540.30,
   HDFCBANK: 1623.40, ICICIBANK: 985.20, HINDUNILVR: 2480.60,
@@ -56,22 +49,18 @@ const stockPrices = {
   HDFCLIFE: 680.30, ICICIGI: 1780.40, SBICARD: 780.50,
 };
 
-// Lock in day-open price once at startup
 const openPrices = { ...stockPrices };
 
-// ── LIVE PRICE ENGINE (runs every 1 second) ───────────────
-setInterval(() => {
+const tickInterval = setInterval(() => {
   const updates = {};
   for (const symbol of Object.keys(stockPrices)) {
     const price = stockPrices[symbol];
     const rand = Math.random();
-    // 2% chance of bigger spike, otherwise tiny tick
     const movePct = rand < 0.02
       ? (Math.random() - 0.5) * 0.01
       : (Math.random() - 0.5) * 0.005;
 
     let newPrice = parseFloat((price * (1 + movePct)).toFixed(2));
-    // Circuit breaker: clamp within ±20% of open
     newPrice = Math.max(openPrices[symbol] * 0.80, Math.min(openPrices[symbol] * 1.20, newPrice));
 
     const change = parseFloat((newPrice - openPrices[symbol]).toFixed(2));
@@ -88,9 +77,7 @@ setInterval(() => {
   io.emit("price_update", updates);
 }, 1000);
 
-// Send full snapshot on new connection
 io.on("connection", (socket) => {
-  console.log(`🔌 Client connected: ${socket.id}`);
   const snapshot = {};
   for (const symbol of Object.keys(stockPrices)) {
     const change = parseFloat((stockPrices[symbol] - openPrices[symbol]).toFixed(2));
@@ -103,40 +90,34 @@ io.on("connection", (socket) => {
     };
   }
   socket.emit("price_snapshot", snapshot);
-  socket.on("disconnect", () => console.log(`🔌 Client disconnected: ${socket.id}`));
 });
 
-// ── MIDDLEWARE ────────────────────────────────────────────
-app.use(cors({
-  origin: allowedOrigins,
-  credentials: true,
-}));
-app.use(express.json());
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}, shutting down gracefully...`);
+  clearInterval(tickInterval);
+  io.close();
+  server.close(async () => {
+    await mongoose.connection.close().catch(() => {});
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 5000).unref();
+}
 
-// ── ROUTES ────────────────────────────────────────────────
-app.use("/api/auth", require("./routes/auth"));
-app.use("/api/dashboard", require("./routes/dashboard"));
-app.use("/api/admin", require("./routes/admin"));
-app.use("/api/ai", require("./routes/ai")); 
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
-app.get("/api/health", (req, res) => res.json({ status: "ok", time: new Date() }));
-
-app.use((req, res) => res.status(404).json({ message: "Route not found." }));
-
-app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(500).json({ message: "Internal server error." });
-});
-
-// ── DATABASE + START ──────────────────────────────────────
-const PORT = process.env.PORT || 3002;
 mongoose
-  .connect(process.env.MONGO_URI)
+  .connect(config.mongoUri)
   .then(() => {
-    console.log("✅ MongoDB connected");
-    server.listen(PORT, () => console.log(`✅ Server running on port ${PORT} with live prices 📈`));
+    console.log("MongoDB connected");
+    server.listen(config.port, () => {
+      console.log(`Server running on port ${config.port} (simulated market feed)`);
+    });
   })
   .catch((err) => {
-    console.error("❌ MongoDB connection failed:", err.message);
+    console.error("MongoDB connection failed:", err.message);
     process.exit(1);
   });
