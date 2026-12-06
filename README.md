@@ -1,265 +1,179 @@
-# 📈 Zerodha Clone — Full-Stack Trading Platform
+# PaperKite — Educational Paper-Trading Simulator
 
-A production-ready clone of India's largest stock broker platform, featuring **real-time ticking stock prices**, portfolio management, order execution, and a complete admin panel.
+PaperKite is an educational full-stack equity paper-trading simulator built with React, Vite, Express, MongoDB, and Socket.IO. Inspired by modern Indian brokerage dashboards (such as Zerodha Kite), it demonstrates transactional order execution, integer-paise virtual ledger accounting, simulated WebSocket market quotes, and role-based portfolio administration.
 
-🔗 **Live Demo:** [zerodha-clone-flax.vercel.app](https://zerodha-clone-flax.vercel.app)
-
----
-
-## ✨ Features
-
-### 👤 User
-- **Authentication** — Signup, Login, JWT-based sessions, password change
-- **Live Prices** — 80+ NSE stocks with real-time price ticks via WebSockets (Socket.io)
-- **Watchlist** — Add/remove stocks, live price updates
-- **Orders** — Buy & Sell with MIS (intraday) and CNC (delivery) support
-- **Holdings** — Long-term portfolio with P&L tracking
-- **Positions** — Active intraday trades
-- **Funds** — Virtual wallet with balance management
-- **Profile** — View and update account details
-
-### 🛡️ Admin
-- **Admin Dashboard** — Platform-wide overview
-- **User Management** — View all users and their details
-- **Order Management** — Monitor all orders across the platform
-- **Role-based Access Control** — Separate admin routes and guards
-
-### ⚡ Technical Highlights
-- Real-time price engine with a **random walk algorithm** + circuit breakers (±20% from open)
-- **WebSocket price broadcasting** — all clients get synchronized live data
-- Protected routes with `ProtectedRoute` and `AdminRoute` wrappers
-- Auto token refresh / redirect on 401 responses
-- CORS configured for multi-origin deployments
+> **Disclaimer:** PaperKite is an independent educational project. It is **not** affiliated with Zerodha Broking Ltd, NSE, BSE, or SEBI. All funds are virtual INR, all market prices are server-simulated, and no real money, real trades, or real financial advice are involved.
 
 ---
 
-## 🛠️ Tech Stack
+## Key Features
+
+### Trader Simulator
+- **Authentication & Session Security:** Signup, login, logout token revocation, password change invalidating prior sessions (`tokenVersion`), and active-account enforcement on both HTTP routes and Socket.IO connections.
+- **Canonical Simulated Market Feed:** 87 canonical NSE/BSE equity instruments served from `/api/market/instruments` and streamed over Socket.IO with monotonic sequence numbers (`seq`), session high/low ranges, and live connection-status indicators.
+- **Atomic Order Execution (`MARKET` & `LIMIT`):**
+  - Whole-share integer quantities (`1–1,000,000`).
+  - `MARKET` orders fill immediately at the server-owned simulated price (client execution prices are ignored).
+  - `LIMIT` orders execute immediately if marketable, or remain `OPEN` with virtual funds (`BUY`) or shares (`SELL`) reserved until matched by simulated market ticks or cancelled.
+  - Only `OPEN` orders can be cancelled; executed/cancelled orders cannot have history rewritten.
+- **Strict Product Isolation (`CNC` & `MIS`):**
+  - `CNC` (Delivery) trades manage `Holding` records.
+  - `MIS` (Intraday) trades manage `Position` records.
+  - Selling never falls back across products.
+- **Integer-Paise Accounting & Ledger:** All monetary calculations run in integer paise (`1 INR = 100 paise`) inside MongoDB replica-set transactions, writing an auditable `LedgerEntry` for every deposit, trade fill, reservation, cancellation release, and admin fund adjustment.
+- **Watchlist:** Stores canonical symbol + exchange and displays live server-simulated quotes.
+- **Optional Educational AI Chat:** Uses Google Gemini when `GEMINI_API_KEY` is configured, requires explicit user consent before sending simulated portfolio context externally, and degrades cleanly when unconfigured.
+
+### Admin Console
+- **One-Time Fail-Closed Bootstrap:** `POST /api/admin/bootstrap` requires a high-entropy `ADMIN_SETUP_KEY` (24+ chars), uses timing-safe comparison, and permanently locks once an admin exists.
+- **Platform Stats:** UTC-aligned 7-day trader registration chart (excluding admins) and order status breakdown (`EXECUTED`, `OPEN`, `CANCELLED`, `REJECTED`).
+- **Trader Management:** Debounced search (regex-escaped), status/verification filters, paginated order history, holdings, positions, ledger inspection, ledger-backed virtual fund adjustments, and atomic user deletion across all owned collections.
+
+---
+
+## Tech Stack
 
 | Layer | Technology |
-|-------|-----------|
-| Frontend | React 18, Vite, React Router v6 |
-| Styling | Custom CSS |
-| Charts | Chart.js, react-chartjs-2 |
-| Real-time | Socket.io-client |
-| HTTP Client | Axios |
-| Backend | Node.js, Express |
-| WebSockets | Socket.io |
-| Database | MongoDB + Mongoose |
-| Auth | JWT + bcryptjs |
-| Frontend Deploy | Vercel |
-| Backend Deploy | Render |
-| Database Host | MongoDB Atlas |
+|-------|------------|
+| Frontend | React 18, Vite 5, React Router v6, Chart.js, Axios, Socket.IO Client |
+| Backend | Node.js, Express 4, Socket.IO 4, Mongoose 8, Helmet, express-rate-limit, bcryptjs, jsonwebtoken |
+| Database | MongoDB 7+ (Replica Set required for multi-document ACID transactions) |
+| Testing | Vitest, Supertest, React Testing Library, jsdom |
 
 ---
 
-## 🗂️ Project Structure
+## Prerequisites & Replica Set Requirement
 
-```
-zerodha-clone/
-├── frontend/                    # React + Vite app
-│   ├── src/
-│   │   ├── admin/               # Admin panel pages
-│   │   ├── context/             # AuthContext, GeneralContext
-│   │   ├── dashboard/           # Trading dashboard components
-│   │   │   ├── Holdings.jsx
-│   │   │   ├── Positions.jsx
-│   │   │   ├── Orders.jsx
-│   │   │   ├── WatchList.jsx
-│   │   │   ├── Funds.jsx
-│   │   │   ├── BuyActionWindow.jsx
-│   │   │   └── SellActionWindow.jsx
-│   │   ├── hooks/
-│   │   │   └── useLivePrices.js # Socket.io price hook
-│   │   ├── landing_page/        # Public marketing pages
-│   │   │   └── signup/          # Login & Signup pages
-│   │   └── utils/
-│   │       └── api.js           # Axios instance with JWT interceptor
-│   ├── vercel.json              # Vercel routing config
-│   └── vite.config.js
-│
-└── backend/                     # Express API server
-    ├── index.js                 # Entry point + Socket.io price engine
-    ├── middleware/
-    │   └── auth.js              # JWT verifyToken middleware
-    ├── models/
-    │   ├── User.js
-    │   ├── Holding.js
-    │   ├── Position.js
-    │   ├── Order.js
-    │   └── Watchlist.js
-    └── routes/
-        ├── auth.js              # /api/auth/*
-        ├── dashboard.js         # /api/dashboard/*
-        └── admin.js             # /api/admin/*
-```
+Because order placement, limit reservation, cancellation, user deletion, and admin fund adjustments use **MongoDB multi-document ACID transactions** (`session.withTransaction`), MongoDB **must** run as a replica set:
+- **Production (MongoDB Atlas):** M0/dedicated Atlas clusters run as replica sets by default.
+- **Local Development:** Start `mongod` with `--replSet rs0` and run `rs.initiate()` once:
+  ```bash
+  mongod --dbpath ./data/db --port 27017 --replSet rs0
+  ```
+  Then in `mongosh`:
+  ```js
+  rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "127.0.0.1:27017" }] })
+  ```
 
 ---
 
-## 🚀 Running Locally
+## Local Setup
 
-### Prerequisites
-- Node.js v18+
-- MongoDB (local or Atlas)
-
-### 1. Clone the repo
-```bash
-git clone https://github.com/your-username/zerodha-clone.git
-cd zerodha-clone
-```
-
-### 2. Backend Setup
+### 1. Backend
 ```bash
 cd backend
-npm install
+npm ci
 cp .env.example .env
 ```
+Edit `backend/.env` with a valid `MONGO_URI` (replica set) and a strong `JWT_SECRET` (minimum 16 chars in dev, 32+ chars in production).
 
-Edit `.env` with your values:
-```env
-MONGO_URI=mongodb://localhost:27017/zerodha
-JWT_SECRET=your_super_secret_jwt_key
-PORT=3002
-ADMIN_SETUP_KEY=your_admin_key
-FRONTEND_URL=http://localhost:5173
-```
-
+Useful backend scripts:
 ```bash
-npm run dev        # starts on http://localhost:3002
+npm run dev              # Start API + Socket.IO server with nodemon on PORT (default 3002)
+npm start                # Start API + Socket.IO server
+npm run seed             # Sync canonical instruments (optional demo user via SEED_DEMO_EMAIL & SEED_DEMO_PASSWORD)
+npm run migrate          # Backfill legacy rupee balances / symbols into canonical paise schema
+npm run bootstrap-admin  # Operator CLI to create/update an admin via ADMIN_EMAIL & ADMIN_PASSWORD env vars
+npm test                 # Run Vitest + Supertest integration suite (requires replica-set MongoDB)
 ```
 
-### 3. Frontend Setup
+### 2. Frontend
 ```bash
 cd frontend
-npm install
-npm run dev        # starts on http://localhost:5173
+npm ci
+npm run dev              # Starts Vite dev server on http://localhost:5173 (proxies /api and /socket.io to :3002)
 ```
 
-The frontend's Vite dev server proxies `/api/*` → `localhost:3002` automatically.
+Frontend verification commands:
+```bash
+npm test                 # Run Vitest + React Testing Library component tests
+npm run build            # Build production bundle in dist/
+```
 
 ---
 
-## 🌐 Deployment (Free Tier)
+## Deployment
 
-### Step 1 — MongoDB Atlas
-1. Go to [mongodb.com/atlas](https://mongodb.com/atlas) → create a free M0 cluster
-2. **Database Access** → Add a database user
-3. **Network Access** → Allow from anywhere (`0.0.0.0/0`)
-4. **Connect** → Copy your connection string
+### Backend
+Deploy `backend/` to a Node hosting service (e.g., Render, Railway, Fly.io) with:
+- `MONGO_URI`: MongoDB Atlas replica-set connection string
+- `JWT_SECRET`: Strong random secret (32+ chars)
+- `NODE_ENV=production`
+- `FRONTEND_URL`: Exact deployed frontend origin (e.g., `https://your-app.vercel.app`)
+- `ADMIN_SETUP_KEY` (optional, remove after bootstrapping first admin)
+- `GEMINI_API_KEY` (optional, enables AI chat)
 
-### Step 2 — Backend on Render
-1. Go to [render.com](https://render.com) → **New Web Service** → connect your GitHub repo
-2. Set **Root Directory** to `backend`
-3. Set **Start Command** to `node index.js`
-4. Add these environment variables:
-
-| Key | Value |
-|-----|-------|
-| `MONGO_URI` | Your Atlas connection string |
-| `JWT_SECRET` | Any long random string |
-| `PORT` | `3002` |
-| `ADMIN_SETUP_KEY` | Your chosen admin key |
-| `FRONTEND_URL` | Your Vercel URL (add after Step 4) |
-
-### Step 3 — Configure Frontend with your Render URL
-In `frontend/vercel.json`, replace the backend URL:
-```json
-{
-  "rewrites": [
-    {
-      "source": "/api/:path*",
-      "destination": "https://YOUR-APP.onrender.com/api/:path*"
-    },
-    {
-      "source": "/(.*)",
-      "destination": "/index.html"
-    }
-  ]
-}
-```
-
-In `frontend/.env.production`:
-```env
-VITE_BACKEND_URL=https://YOUR-APP.onrender.com
-```
-
-### Step 4 — Frontend on Vercel
-1. Go to [vercel.com](https://vercel.com) → **New Project** → connect your repo
-2. Set **Root Directory** to `frontend`
-3. Framework: **Vite**
-4. Add environment variable: `VITE_BACKEND_URL` = your Render URL
-5. Deploy → copy your Vercel URL
-6. Go back to Render → add `FRONTEND_URL` = your Vercel URL → redeploy backend
-
-> ⚠️ **Note:** Render's free tier spins down after 15 min of inactivity. The first request after sleep may take ~30 seconds to respond.
+### Frontend
+Deploy `frontend/` (e.g., Vercel, Netlify) with:
+- Build command: `npm run build`, output directory: `dist`
+- `VITE_BACKEND_URL`: Exact deployed backend origin (without trailing slash)
+- `frontend/vercel.json` includes the SPA fallback rewrite (`/(.*) -> /index.html`) so deep-linked routes refresh cleanly.
 
 ---
 
-## 🔌 API Reference
+## API Reference
+
+### Health & Market — `/api`
+| Method | Route | Description | Auth |
+|--------|-------|-------------|------|
+| GET | `/api/health` | Service liveness check | Public |
+| GET | `/api/ready` | Database readiness check | Public |
+| GET | `/api/market/instruments` | Canonical simulated instrument list (`?search=`) | Public |
+| GET | `/api/market/snapshot` | Full simulated quote map + sequence number | Public |
+| GET | `/api/market/instruments/:symbol` | Single simulated quote | Public |
 
 ### Auth — `/api/auth`
 | Method | Route | Description | Auth |
 |--------|-------|-------------|------|
-| POST | `/signup` | Register new user | ❌ |
-| POST | `/login` | Login, returns JWT | ❌ |
-| GET | `/me` | Get current user | ✅ |
-| PUT | `/profile` | Update profile | ✅ |
-| PUT | `/change-password` | Change password | ✅ |
+| POST | `/api/auth/signup` | Register trader account | Public |
+| POST | `/api/auth/login` | Authenticate and issue JWT | Public |
+| POST | `/api/auth/logout` | Increment `tokenVersion` to revoke active JWTs | User |
+| GET | `/api/auth/me` | Current user profile | User |
+| PUT | `/api/auth/profile` | Update allowlisted `name` and `phone` | User |
+| PUT | `/api/auth/change-password` | Update password and rotate `tokenVersion` | User |
 
 ### Dashboard — `/api/dashboard`
 | Method | Route | Description | Auth |
 |--------|-------|-------------|------|
-| GET | `/holdings` | Get user holdings | ✅ |
-| GET | `/positions` | Get intraday positions | ✅ |
-| GET | `/orders` | Get all orders | ✅ |
-| POST | `/orders` | Place a new order | ✅ |
-| GET | `/watchlist` | Get watchlist | ✅ |
-| POST | `/watchlist` | Add to watchlist | ✅ |
-| DELETE | `/watchlist/:symbol` | Remove from watchlist | ✅ |
-| GET | `/funds` | Get fund balance | ✅ |
+| GET | `/api/dashboard/summary` | Funds, holdings, positions, and recent orders | User |
+| GET | `/api/dashboard/holdings` | CNC holdings enriched with live simulated quotes | User |
+| GET | `/api/dashboard/positions` | MIS positions enriched with live simulated quotes | User |
+| GET | `/api/dashboard/orders` | User order history | User |
+| POST | `/api/dashboard/orders` | Place `MARKET` or `LIMIT` order (`CNC` or `MIS`), supports `X-Idempotency-Key` | User |
+| DELETE | `/api/dashboard/orders/:id` | Cancel an `OPEN` limit order and release reserved funds/shares | User |
+| GET | `/api/dashboard/funds` | Available & reserved virtual INR balances | User |
+| POST | `/api/dashboard/funds/add` | Add virtual INR funds (writes `DEPOSIT` ledger entry) | User |
+| GET | `/api/dashboard/ledger` | Paginated virtual ledger history | User |
+| GET | `/api/dashboard/watchlist` | Watchlist enriched with live simulated quotes | User |
+| POST | `/api/dashboard/watchlist` | Add canonical symbol to watchlist | User |
+| DELETE | `/api/dashboard/watchlist/:id` | Remove watchlist item by ID | User |
+
+### AI — `/api/ai`
+| Method | Route | Description | Auth |
+|--------|-------|-------------|------|
+| GET | `/api/ai/status` | Reports whether Gemini AI is configured + consent disclosure | User |
+| POST | `/api/ai/chat` | Educational portfolio Q&A (requires `consentAccepted: true`) | User |
 
 ### Admin — `/api/admin`
 | Method | Route | Description | Auth |
 |--------|-------|-------------|------|
-| GET | `/users` | List all users | ✅ Admin |
-| GET | `/users/:id` | User details | ✅ Admin |
-| GET | `/orders` | All platform orders | ✅ Admin |
+| POST | `/api/admin/bootstrap` | One-time initial admin creation (requires `ADMIN_SETUP_KEY`) | Setup Key |
+| GET | `/api/admin/stats` | UTC platform stats, 7-day registrations, order breakdown | Admin |
+| GET | `/api/admin/users` | Paginated, filtered trader list | Admin |
+| GET | `/api/admin/users/:id` | Trader profile, holdings, positions, paginated orders, recent ledger | Admin |
+| PUT | `/api/admin/users/:id` | Update `isActive`, `kycStatus`, `name`, `phone`, or `funds` (with ledger entry) | Admin |
+| DELETE | `/api/admin/users/:id` | Atomically delete trader and all owned records | Admin |
+| GET | `/api/admin/orders` | Paginated, filtered platform order book | Admin |
 
-### WebSocket Events
-| Event | Direction | Description |
-|-------|-----------|-------------|
-| `price_snapshot` | Server → Client | Full price snapshot on connect |
-| `price_update` | Server → Client | Live tick every 1 second |
-
----
-
-## 🔒 Environment Variables
-
-### Backend (`.env`)
-```env
-MONGO_URI=          # MongoDB connection string
-JWT_SECRET=         # Secret for signing JWTs
-PORT=3002           # Server port
-ADMIN_SETUP_KEY=    # Key to promote users to admin
-FRONTEND_URL=       # Allowed CORS origin
-```
-
-### Frontend (`.env.production`)
-```env
-VITE_BACKEND_URL=   # Your Render backend URL
-```
-
-> ⚠️ Never commit `.env` files to GitHub — they are gitignored.
+### WebSocket Events (Socket.IO)
+- Handshake requires active JWT via `auth: { token }`.
+- `price_snapshot` (Server -> Client): Initial `{ seq, isSimulated, updatedAt, prices }` map.
+- `price_update` (Server -> Client): Incremental `{ seq, isSimulated, updatedAt, prices }` tick every 1 second.
+- `order_executed` (Server -> Client): Emitted to `user:<id>` when a pending `OPEN` limit order fills.
 
 ---
 
-
-## 🙌 Acknowledgements
-
-- Inspired by [Zerodha Kite](https://kite.zerodha.com/) — India's largest stock broker
-- Built as a college project to learn full-stack development with real-time features
-
----
-
-## 📄 License
-
-This project is for educational purposes only. Not affiliated with Zerodha.
+## Known Limitations
+- Market quotes are generated by a deterministic-capable random-walk simulator (`backend/services/marketEngine.js`), not real NSE/BSE exchange feeds.
+- Transactions require a MongoDB replica set (standalone MongoDB instances without `--replSet` do not support multi-document transactions).
+- Only whole-share equity `MARKET` and `LIMIT` orders on `CNC` and `MIS` products are supported; derivatives (`F&O`), short-selling without existing holdings/positions, and stop-loss (`SL`/`SL-M`) orders are intentionally excluded.
