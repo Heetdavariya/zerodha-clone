@@ -1,12 +1,15 @@
 {
-  "name": "zerodha-backend",
+  "name": "paperkite-backend",
   "version": "1.0.0",
-  "description": "Zerodha Clone Backend API",
+  "description": "PaperKite Educational Paper-Trading Simulator Backend API",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "seed": "node seed.js"
+    "seed": "node scripts/seed.js",
+    "migrate": "node scripts/migrate.js",
+    "bootstrap-admin": "node scripts/bootstrap-admin.js",
+    "test": "vitest run"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
