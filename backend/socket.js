@@ -51,12 +51,17 @@ function setupSocket(server, { allowedOrigins = [] } = {}) {
     io.in(`user:${String(userId)}`).disconnectSockets(true);
   }
 
+  function emitOrderExecuted(order) {
+    if (!order?.user) return;
+    io.to(`user:${String(order.user)}`).emit("order_executed", order);
+  }
+
   function closeSocket() {
     unsubscribeTicks();
     io.close();
   }
 
-  return { io, disconnectUserSockets, closeSocket };
+  return { io, disconnectUserSockets, emitOrderExecuted, closeSocket };
 }
 
 module.exports = { setupSocket };

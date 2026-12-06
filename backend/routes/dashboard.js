@@ -1,276 +1,345 @@
 const express = require("express");
-const router = express.Router();
 const { verifyToken } = require("../middleware/auth");
 const Holding = require("../models/Holding");
 const Position = require("../models/Position");
 const Order = require("../models/Order");
 const Watchlist = require("../models/Watchlist");
+const LedgerEntry = require("../models/LedgerEntry");
 const User = require("../models/User");
+const { getCanonicalInstrument, normalizeSymbol } = require("../data/instruments");
+const { marketEngine } = require("../services/marketEngine");
+const {
+  placeOrder,
+  cancelOrder,
+  addVirtualFunds,
+} = require("../services/orderService");
+const { fromPaise, formatINR } = require("../utils/money");
+const { isValidObjectId, parsePositiveInt } = require("../utils/validation");
 
-// ── HOLDINGS ──────────────────────────────────────────────
-router.get("/holdings", verifyToken, async (req, res) => {
+const router = express.Router();
+
+function enrichHolding(doc) {
+  const quote = marketEngine.getQuote(doc.name);
+  const livePricePaise = quote ? quote.pricePaise : doc.pricePaise;
+  const livePrice = fromPaise(livePricePaise);
+  const avgPaise = doc.avgPaise;
+  const investedPaise = doc.costBasisPaise ?? doc.qty * avgPaise;
+  const currentPaise = doc.qty * livePricePaise;
+  const pnlPaise = currentPaise - investedPaise;
+  return {
+    _id: String(doc._id),
+    name: doc.name,
+    qty: doc.qty,
+    reservedQty: doc.reservedQty || 0,
+    availableQty: Math.max(0, doc.qty - (doc.reservedQty || 0)),
+    avg: fromPaise(avgPaise),
+    avgPaise,
+    price: livePrice,
+    pricePaise: livePricePaise,
+    investedValue: fromPaise(investedPaise),
+    currentValue: fromPaise(currentPaise),
+    pnl: fromPaise(pnlPaise),
+    dayChange: quote ? quote.change : 0,
+    dayChangePercent: quote ? quote.changePercent : "0.00%",
+    dayIsDown: quote ? quote.isDown : false,
+  };
+}
+
+function enrichPosition(doc) {
+  const base = enrichHolding(doc);
+  return {
+    ...base,
+    product: doc.product,
+  };
+}
+
+// ── HOLDINGS (CNC) ────────────────────────────────────────
+router.get("/holdings", verifyToken, async (req, res, next) => {
   try {
-    const holdings = await Holding.find({ user: req.user._id });
-    res.json(holdings);
+    const holdings = await Holding.find({ user: req.user._id }).sort({ name: 1 });
+    return res.json(holdings.map(enrichHolding));
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
-// ── POSITIONS ─────────────────────────────────────────────
-router.get("/positions", verifyToken, async (req, res) => {
+// ── POSITIONS (MIS) ───────────────────────────────────────
+router.get("/positions", verifyToken, async (req, res, next) => {
   try {
-    const positions = await Position.find({ user: req.user._id });
-    res.json(positions);
+    const positions = await Position.find({ user: req.user._id }).sort({ name: 1 });
+    return res.json(positions.map(enrichPosition));
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
 // ── ORDERS ────────────────────────────────────────────────
-router.get("/orders", verifyToken, async (req, res) => {
+router.get("/orders", verifyToken, async (req, res, next) => {
   try {
     const orders = await Order.find({ user: req.user._id }).sort({ createdAt: -1 });
-    res.json(orders);
+    return res.json(orders);
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
-// POST /api/dashboard/orders — place a new order
-router.post("/orders", verifyToken, async (req, res) => {
+// POST /api/dashboard/orders — place a new paper-trading order
+router.post("/orders", verifyToken, async (req, res, next) => {
   try {
-    const { name, qty, price, mode, orderType, product, exchange } = req.body;
-    if (!name || !qty || !price || !mode)
-      return res.status(400).json({ message: "Stock name, qty, price and mode are required." });
+    const idempotencyKey = req.headers["x-idempotency-key"];
+    const result = await placeOrder(req.user._id, req.body, { idempotencyKey });
+    const { order, idempotent } = result;
 
-    const user = await User.findById(req.user._id);
-    const totalCost = qty * price;
-
-    if (mode === "BUY") {
-      // Check funds first
-      if (user.funds < totalCost)
-        return res.status(400).json({ message: "Insufficient funds." });
-
-      // Deduct funds
-      user.funds -= totalCost;
-      await user.save();
-
-      if (product === "MIS") {
-        // ── Intraday trade → goes to Positions
-        const existing = await Position.findOne({ user: req.user._id, name });
-        if (existing) {
-          const newQty = existing.qty + qty;
-          const newAvg = ((existing.avg * existing.qty) + (price * qty)) / newQty;
-          existing.qty = newQty;
-          existing.avg = parseFloat(newAvg.toFixed(2));
-          existing.price = price;
-          await existing.save();
-        } else {
-          await Position.create({
-            user: req.user._id,
-            product: "MIS",
-            name,
-            qty,
-            avg: price,
-            price,
-            net: "0",
-            day: "0%",
-            isLoss: false,
-          });
-        }
-      } else {
-        // ── CNC or NRML → goes to Holdings
-        const existing = await Holding.findOne({ user: req.user._id, name });
-        if (existing) {
-          const newQty = existing.qty + qty;
-          const newAvg = ((existing.avg * existing.qty) + (price * qty)) / newQty;
-          existing.qty = newQty;
-          existing.avg = parseFloat(newAvg.toFixed(2));
-          existing.price = price;
-          await existing.save();
-        } else {
-          await Holding.create({ user: req.user._id, name, qty, avg: price, price });
-        }
-      }
-
-    } else if (mode === "SELL") {
-      if (product === "MIS") {
-        // ── Selling intraday → check Positions first
-        const position = await Position.findOne({ user: req.user._id, name });
-        if (position && position.qty >= qty) {
-          position.qty -= qty;
-          if (position.qty === 0) await position.deleteOne();
-          else { position.price = price; await position.save(); }
-        } else {
-          // Fallback to holdings if not found in positions
-          const holding = await Holding.findOne({ user: req.user._id, name });
-          if (holding && holding.qty >= qty) {
-            holding.qty -= qty;
-            if (holding.qty === 0) await holding.deleteOne();
-            else { holding.price = price; await holding.save(); }
-          } else {
-            return res.status(400).json({ message: "Insufficient holdings to sell." });
-          }
-        }
-      } else {
-        // ── Selling CNC/NRML → check Holdings first
-        const holding = await Holding.findOne({ user: req.user._id, name });
-        if (holding && holding.qty >= qty) {
-          holding.qty -= qty;
-          if (holding.qty === 0) await holding.deleteOne();
-          else { holding.price = price; await holding.save(); }
-        } else {
-          // Fallback to positions if not found in holdings
-          const position = await Position.findOne({ user: req.user._id, name });
-          if (position && position.qty >= qty) {
-            position.qty -= qty;
-            if (position.qty === 0) await position.deleteOne();
-            else { position.price = price; await position.save(); }
-          } else {
-            return res.status(400).json({ message: "Insufficient holdings to sell." });
-          }
-        }
-      }
-
-      // Credit funds back
-      user.funds += totalCost;
-      await user.save();
+    const action = order.mode === "BUY" ? "Bought" : "Sold";
+    let message;
+    if (order.status === "OPEN") {
+      message = `Placed OPEN ${order.mode} LIMIT order for ${order.qty} share${order.qty > 1 ? "s" : ""} of ${order.name} @ ${formatINR(order.pricePaise)}.`;
+    } else {
+      message = `${action} ${order.qty} share${order.qty > 1 ? "s" : ""} of ${order.name} @ ${formatINR(order.pricePaise)} — ${formatINR(order.totalPaise)} ${order.mode === "BUY" ? "debited" : "credited"}.`;
     }
 
-    // Save order record
-    const order = await Order.create({
-      user: req.user._id,
-      name,
-      qty,
-      price,
-      mode,
-      orderType: orderType || "MARKET",
-      product: product || "CNC",
-      exchange: exchange || "NSE",
-      status: "EXECUTED",
-    });
-
-    const action = mode === "BUY" ? "Bought" : "Sold";
-    const totalAmt = (qty * price).toLocaleString("en-IN", { minimumFractionDigits: 2 });
-    res.status(201).json({
-      message: `${action} ${qty} share${qty > 1 ? "s" : ""} of ${name} @ ₹${price} — ₹${totalAmt} ${mode === "BUY" ? "debited" : "credited"}.`,
-      order
+    return res.status(idempotent ? 200 : 201).json({
+      message,
+      idempotent,
+      order,
     });
   } catch (err) {
-    console.error("Order error:", err);
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
-// DELETE /api/dashboard/orders/:id — cancel order
-router.delete("/orders/:id", verifyToken, async (req, res) => {
+// DELETE /api/dashboard/orders/:id — cancel an OPEN order
+router.delete("/orders/:id", verifyToken, async (req, res, next) => {
   try {
-    const order = await Order.findOne({ _id: req.params.id, user: req.user._id });
-    if (!order) return res.status(404).json({ message: "Order not found." });
-    order.status = "CANCELLED";
-    await order.save();
-    res.json({ message: "Order cancelled." });
+    const order = await cancelOrder(req.user._id, req.params.id);
+    return res.json({ message: "Order cancelled.", order });
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
-// ── FUNDS ─────────────────────────────────────────────────
-router.get("/funds", verifyToken, async (req, res) => {
+// ── FUNDS & LEDGER ────────────────────────────────────────
+router.get("/funds", verifyToken, async (req, res, next) => {
   try {
-    const user = await User.findById(req.user._id).select("funds");
-    res.json({ funds: user.funds });
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ message: "User not found." });
+    return res.json({
+      funds: fromPaise(user.fundsPaise),
+      reservedFunds: fromPaise(user.reservedFundsPaise),
+      totalFunds: fromPaise(user.fundsPaise + user.reservedFundsPaise),
+      fundsPaise: user.fundsPaise,
+      reservedFundsPaise: user.reservedFundsPaise,
+      isSimulated: true,
+    });
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
-router.post("/funds/add", verifyToken, async (req, res) => {
+router.post("/funds/add", verifyToken, async (req, res, next) => {
   try {
-    const { amount } = req.body;
-    if (!amount || amount <= 0)
-      return res.status(400).json({ message: "Valid amount required." });
-    const user = await User.findByIdAndUpdate(
-      req.user._id,
-      { $inc: { funds: amount } },
-      { new: true }
-    ).select("funds");
-    res.json({ message: `₹${amount} added successfully.`, funds: user.funds });
+    const idempotencyKey = req.headers["x-idempotency-key"] || req.body?.idempotencyKey;
+    const result = await addVirtualFunds(req.user._id, req.body?.amount, { idempotencyKey });
+    return res.status(result.idempotent ? 200 : 201).json({
+      message: `${formatINR(result.entry.amountPaise)} virtual funds added successfully.`,
+      funds: result.funds,
+      reservedFunds: result.reservedFunds,
+      entry: result.entry,
+      idempotent: result.idempotent,
+    });
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
+  }
+});
+
+router.get("/ledger", verifyToken, async (req, res, next) => {
+  try {
+    const limit = parsePositiveInt(req.query.limit, 50, { min: 1, max: 200 }) || 50;
+    const page = parsePositiveInt(req.query.page, 1, { min: 1, max: 1000 }) || 1;
+    const [total, entries] = await Promise.all([
+      LedgerEntry.countDocuments({ user: req.user._id }),
+      LedgerEntry.find({ user: req.user._id })
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit),
+    ]);
+    return res.json({
+      entries: entries.map((e) => e.toDTO()),
+      total,
+      page,
+      pages: Math.max(1, Math.ceil(total / limit)),
+    });
+  } catch (err) {
+    return next(err);
   }
 });
 
 // ── WATCHLIST ─────────────────────────────────────────────
-router.get("/watchlist", verifyToken, async (req, res) => {
+router.get("/watchlist", verifyToken, async (req, res, next) => {
   try {
-    const list = await Watchlist.find({ user: req.user._id });
-    res.json(list);
+    const list = await Watchlist.find({ user: req.user._id }).sort({ createdAt: 1 });
+    const enriched = list.map((item) => {
+      const quote = marketEngine.getQuote(item.name);
+      return {
+        _id: String(item._id),
+        name: item.name,
+        companyName: quote?.name || item.name,
+        exchange: item.exchange,
+        price: quote ? quote.price : 0,
+        change: quote ? quote.change : 0,
+        changePercent: quote ? quote.changePercent : "0.00%",
+        isDown: quote ? quote.isDown : false,
+        isSimulated: true,
+      };
+    });
+    return res.json(enriched);
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
-router.post("/watchlist", verifyToken, async (req, res) => {
+router.post("/watchlist", verifyToken, async (req, res, next) => {
   try {
-    const { name, price, change, changePercent, isDown, exchange } = req.body;
-    if (!name) return res.status(400).json({ message: "Stock name required." });
-    const exists = await Watchlist.findOne({ user: req.user._id, name });
-    if (exists) return res.status(409).json({ message: "Already in watchlist." });
+    const rawSymbol = req.body?.symbol ?? req.body?.name;
+    const symbol = normalizeSymbol(rawSymbol);
+    const instrument = getCanonicalInstrument(symbol);
+    if (!instrument) {
+      return res.status(400).json({ message: `Unknown stock symbol: '${symbol || ""}'.` });
+    }
+
+    const exchange = String(req.body?.exchange || instrument.primaryExchange || "NSE")
+      .trim()
+      .toUpperCase();
+    if (!instrument.exchanges.includes(exchange)) {
+      return res.status(400).json({ message: `Unsupported exchange '${exchange}' for ${instrument.symbol}.` });
+    }
+
+    const exists = await Watchlist.findOne({ user: req.user._id, name: instrument.symbol });
+    if (exists) {
+      return res.status(409).json({ message: "Already in watchlist." });
+    }
+
     const item = await Watchlist.create({
       user: req.user._id,
-      name,
-      price: price || 0,
-      change: change || "0",
-      changePercent: changePercent || "0%",
-      isDown: isDown || false,
-      exchange: exchange || "NSE",
+      name: instrument.symbol,
+      exchange,
     });
-    res.status(201).json(item);
+    const quote = marketEngine.getQuote(instrument.symbol);
+
+    return res.status(201).json({
+      _id: String(item._id),
+      name: item.name,
+      companyName: quote?.name || instrument.name,
+      exchange: item.exchange,
+      price: quote ? quote.price : 0,
+      change: quote ? quote.change : 0,
+      changePercent: quote ? quote.changePercent : "0.00%",
+      isDown: quote ? quote.isDown : false,
+      isSimulated: true,
+    });
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    if (err.code === 11000) {
+      return res.status(409).json({ message: "Already in watchlist." });
+    }
+    return next(err);
   }
 });
 
-router.delete("/watchlist/:id", verifyToken, async (req, res) => {
+router.delete("/watchlist/:id", verifyToken, async (req, res, next) => {
   try {
-    await Watchlist.findOneAndDelete({ _id: req.params.id, user: req.user._id });
-    res.json({ message: "Removed from watchlist." });
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid watchlist item ID." });
+    }
+    const deleted = await Watchlist.findOneAndDelete({
+      _id: req.params.id,
+      user: req.user._id,
+    });
+    if (!deleted) {
+      return res.status(404).json({ message: "Watchlist item not found." });
+    }
+    return res.json({ message: "Removed from watchlist." });
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 
 // ── SUMMARY / PORTFOLIO ───────────────────────────────────
-router.get("/summary", verifyToken, async (req, res) => {
+router.get("/summary", verifyToken, async (req, res, next) => {
   try {
-    const user = await User.findById(req.user._id).select("funds name email");
-    const holdings = await Holding.find({ user: req.user._id });
-    const positions = await Position.find({ user: req.user._id });
-    const orders = await Order.find({ user: req.user._id }).sort({ createdAt: -1 }).limit(5);
+    const [user, rawHoldings, rawPositions, recentOrders] = await Promise.all([
+      User.findById(req.user._id),
+      Holding.find({ user: req.user._id }),
+      Position.find({ user: req.user._id }),
+      Order.find({ user: req.user._id }).sort({ createdAt: -1 }).limit(5),
+    ]);
+    if (!user) return res.status(404).json({ message: "User not found." });
 
-    const investedValue = holdings.reduce((acc, h) => acc + h.avg * h.qty, 0);
-    const currentValue = holdings.reduce((acc, h) => acc + h.price * h.qty, 0);
-    const totalPnl = currentValue - investedValue;
-    const totalPnlPercent = investedValue > 0
-      ? ((totalPnl / investedValue) * 100).toFixed(2)
-      : "0.00";
+    const holdings = rawHoldings.map(enrichHolding);
+    const positions = rawPositions.map(enrichPosition);
 
-    res.json({
-      user,
-      funds: user.funds,
-      investedValue: parseFloat(investedValue.toFixed(2)),
-      currentValue: parseFloat(currentValue.toFixed(2)),
-      totalPnl: parseFloat(totalPnl.toFixed(2)),
-      totalPnlPercent,
+    const holdingsInvestedPaise = rawHoldings.reduce(
+      (sum, h) => sum + (h.costBasisPaise ?? h.qty * h.avgPaise),
+      0
+    );
+    const holdingsCurrentPaise = holdings.reduce(
+      (sum, h) => sum + h.qty * h.pricePaise,
+      0
+    );
+
+    const positionsInvestedPaise = rawPositions.reduce(
+      (sum, p) => sum + (p.costBasisPaise ?? p.qty * p.avgPaise),
+      0
+    );
+    const positionsCurrentPaise = positions.reduce(
+      (sum, p) => sum + p.qty * p.pricePaise,
+      0
+    );
+
+    const totalInvestedPaise = holdingsInvestedPaise + positionsInvestedPaise;
+    const totalCurrentPaise = holdingsCurrentPaise + positionsCurrentPaise;
+    const totalPnlPaise = totalCurrentPaise - totalInvestedPaise;
+    const totalPnlPercent =
+      totalInvestedPaise > 0
+        ? Number(((totalPnlPaise / totalInvestedPaise) * 100).toFixed(2))
+        : 0;
+
+    const fundsPaise = user.fundsPaise;
+    const reservedFundsPaise = user.reservedFundsPaise;
+    const totalEquityPaise = fundsPaise + reservedFundsPaise + totalCurrentPaise;
+
+    return res.json({
+      user: user.toSafeObject(),
+      funds: fromPaise(fundsPaise),
+      reservedFunds: fromPaise(reservedFundsPaise),
+      holdingsInvestedValue: fromPaise(holdingsInvestedPaise),
+      holdingsCurrentValue: fromPaise(holdingsCurrentPaise),
+      positionsInvestedValue: fromPaise(positionsInvestedPaise),
+      positionsCurrentValue: fromPaise(positionsCurrentPaise),
+      investedValue: fromPaise(totalInvestedPaise),
+      currentValue: fromPaise(totalCurrentPaise),
+      totalEquity: fromPaise(totalEquityPaise),
+      totalPnl: fromPaise(totalPnlPaise),
+      totalPnlPercent: totalPnlPercent.toFixed(2),
       holdingsCount: holdings.length,
       positionsCount: positions.length,
-      recentOrders: orders,
-      holdings: holdings.map((h) => ({ name: h.name, qty: h.qty, avg: h.avg, price: h.price })),
+      recentOrders,
+      holdings: holdings.map((h) => ({
+        name: h.name,
+        qty: h.qty,
+        avg: h.avg,
+        price: h.price,
+      })),
+      positions: positions.map((p) => ({
+        name: p.name,
+        product: p.product,
+        qty: p.qty,
+        avg: p.avg,
+        price: p.price,
+      })),
+      isSimulated: true,
     });
   } catch (err) {
-    res.status(500).json({ message: "Server error." });
+    return next(err);
   }
 });
 

@@ -7,14 +7,21 @@ const watchlistSchema = new mongoose.Schema(
       ref: "User",
       required: true,
     },
-    name: { type: String, required: true },
-    price: { type: Number, default: 0 },
-    change: { type: String, default: "0.00" },
-    changePercent: { type: String, default: "0.00%" },
-    isDown: { type: Boolean, default: false },
-    exchange: { type: String, default: "NSE" },
+    name: {
+      type: String,
+      required: true,
+      uppercase: true,
+      trim: true,
+    },
+    exchange: {
+      type: String,
+      enum: ["NSE", "BSE"],
+      default: "NSE",
+    },
   },
   { timestamps: true }
 );
+
+watchlistSchema.index({ user: 1, name: 1 }, { unique: true });
 
 module.exports = mongoose.model("Watchlist", watchlistSchema);
