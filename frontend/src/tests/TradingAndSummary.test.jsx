@@ -1,0 +1,185 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import api from "../utils/api";
+import GeneralContext from "../context/GeneralContext";
+import Summary from "../dashboard/Summary";
+import SellActionWindow from "../dashboard/SellActionWindow";
+import Markets from "../dashboard/Markets";
+import AIChatbot from "../dashboard/AIChatbot";
+
+const mockLivePrices = {
+  INFY: { symbol: "INFY", price: 1500, change: -50, changePercent: "-3.23%", isDown: true, dayLow: 1490, dayHigh: 1560 },
+  TCS: { symbol: "TCS", price: 4000, change: 100, changePercent: "+2.56%", isDown: false, dayLow: 3900, dayHigh: 4050 },
+};
+
+vi.mock("../hooks/useLivePrices", () => ({
+  default: () => ({ prices: mockLivePrices, connectionStatus: "connected", isLive: true }),
+  disconnectLiveSocket: vi.fn(),
+}));
+
+vi.mock("../hooks/useMarketCatalogue", () => ({
+  default: () => ({
+    instruments: [
+      { symbol: "INFY", name: "Infosys Ltd", price: 3000, primaryExchange: "NSE", sector: "IT", dayLow: 1490, dayHigh: 1560 },
+      { symbol: "TCS", name: "Tata Consultancy Services Ltd", price: 2000, primaryExchange: "NSE", sector: "IT", dayLow: 3900, dayHigh: 4050 },
+    ],
+    loading: false,
+    error: "",
+    reload: vi.fn(),
+  }),
+}));
+
+vi.mock("react-chartjs-2", () => ({
+  Doughnut: ({ data }) => (
+    <div data-testid="mock-donut" data-values={JSON.stringify(data.datasets[0].data)} />
+  ),
+  Bar: () => <div data-testid="mock-bar" />,
+}));
+
+const ctxValue = {
+  refreshCount: 0,
+  triggerRefresh: vi.fn(),
+  openBuyWindow: vi.fn(),
+  openSellWindow: vi.fn(),
+};
+
+describe("Summary, SellActionWindow, Markets & AIChatbot", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("Summary reconciles total equity mathematically with losses and open positions and shows retry on error", async () => {
+    const getSpy = vi.spyOn(api, "get");
+    getSpy.mockRejectedValueOnce({ response: { data: { message: "Network down" } } });
+
+    render(
+      <MemoryRouter>
+        <GeneralContext.Provider value={ctxValue}>
+          <Summary />
+        </GeneralContext.Provider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("Network down")).toBeInTheDocument();
+
+    // Retry succeeds with CNC holding + MIS position at a net loss
+    getSpy.mockResolvedValueOnce({
+      data: {
+        funds: 10000,
+        reservedFunds: 0,
+        investedValue: 9000, // e.g. INFY 2 @ 1600 (3200) + TCS 1 @ 5800 (5800) = 9000
+        holdingsCount: 1,
+        positionsCount: 1,
+        holdings: [{ name: "INFY", qty: 2, avg: 1600, price: 1500 }], // live value = 3000
+        positions: [{ name: "TCS", product: "MIS", qty: 1, avg: 5800, price: 4000 }], // live value = 4000
+        recentOrders: [],
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Retry/i }));
+
+    // Current = 3000 + 4000 = 7000; Total Equity = 10000 + 7000 = 17000; P&L = -2000
+    expect(await screen.findByText(/₹17,000\.00/)).toBeInTheDocument();
+    expect(screen.getByText(/-₹2,000\.00/)).toBeInTheDocument();
+
+    const donut = screen.getByTestId("mock-donut");
+    expect(JSON.parse(donut.getAttribute("data-values"))).toEqual([10000, 3000, 4000]);
+  });
+
+  it("SellActionWindow loads MIS positions separately from CNC holdings and locks MARKET price", async () => {
+    vi.spyOn(api, "get").mockImplementation((url) => {
+      if (url === "/dashboard/holdings") return Promise.resolve({ data: [] });
+      if (url === "/dashboard/positions") {
+        return Promise.resolve({
+          data: [{ _id: "p1", name: "INFY", product: "MIS", qty: 5, reservedQty: 1, availableQty: 4, avg: 1450, price: 1500 }],
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    render(
+      <MemoryRouter>
+        <SellActionWindow stockName="INFY" initialProduct="MIS" onClose={vi.fn()} />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText(/4 shares/i)).toBeInTheDocument();
+    const priceInput = screen.getByLabelText(/Simulated Market Price/i);
+    expect(priceInput).toHaveAttribute("readonly");
+    expect(priceInput).toHaveValue(1500);
+  });
+
+  it("Markets sorts by live simulated price and sends canonical symbol only when watching", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({ data: [] });
+    const postSpy = vi.spyOn(api, "post").mockResolvedValue({ data: { _id: "w1", name: "INFY" } });
+
+    render(
+      <MemoryRouter>
+        <GeneralContext.Provider value={ctxValue}>
+          <Markets />
+        </GeneralContext.Provider>
+      </MemoryRouter>
+    );
+
+    // Click Sim. Price header twice to sort descending by live price (TCS 4000 > INFY 1500)
+    const priceHeader = screen.getByText(/Sim\. Price/i);
+    fireEvent.click(priceHeader); // asc: INFY (1500), TCS (4000)
+    let rows = screen.getAllByRole("row").slice(1);
+    expect(rows[0]).toHaveTextContent("INFY");
+
+    fireEvent.click(priceHeader); // desc: TCS (4000), INFY (1500)
+    rows = screen.getAllByRole("row").slice(1);
+    expect(rows[0]).toHaveTextContent("TCS");
+
+    // No 52W Range fake label
+    expect(screen.queryByText(/52W Range/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Session Range \(Sim\.\)/i)).toBeInTheDocument();
+
+    // Watch sends only canonical symbol & exchange
+    const watchBtns = screen.getAllByRole("button", { name: /Watch/i });
+    fireEvent.click(watchBtns[0]);
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith("/dashboard/watchlist", {
+        symbol: "TCS",
+        exchange: "NSE",
+      });
+    });
+  });
+
+  it("AIChatbot shows consent disclosure before chat and ignores stale response after clearChat", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({
+      data: {
+        configured: true,
+        disclosure: "Sends simulated portfolio to Google Gemini.",
+      },
+    });
+
+    let rejectOrResolve;
+    vi.spyOn(api, "post").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          rejectOrResolve = resolve;
+        })
+    );
+
+    render(<AIChatbot />);
+    fireEvent.click(screen.getByRole("button", { name: /Open PaperKite AI Assistant/i }));
+
+    expect(await screen.findByText(/Data Sharing Disclosure/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /I understand, continue to AI chat/i }));
+
+    const input = await screen.findByPlaceholderText(/Ask about your simulated portfolio/i);
+    fireEvent.change(input, { target: { value: "Hello AI" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/i }));
+
+    // Clear chat while request is in flight
+    fireEvent.click(screen.getByRole("button", { name: /Clear chat/i }));
+
+    // Resolve stale response — must NOT appear
+    rejectOrResolve({ data: { reply: "STALE_REPLY_SHOULD_NOT_SHOW" } });
+    await waitFor(() => {
+      expect(screen.queryByText(/STALE_REPLY_SHOULD_NOT_SHOW/)).not.toBeInTheDocument();
+    });
+  });
+});
