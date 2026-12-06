@@ -23,7 +23,7 @@ export default function Holdings() {
     setError("");
     api
       .get("/dashboard/holdings")
-      .then(({ data }) => setHoldings(data || []))
+      .then(({ data }) => setHoldings(Array.isArray(data) ? data : []))
       .catch((err) => setError(err.response?.data?.message || "Failed to load holdings."))
       .finally(() => setLoading(false));
   }, []);

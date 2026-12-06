@@ -23,9 +23,16 @@ function setStatus(nextStatus) {
   statusListeners.forEach((fn) => fn(nextStatus));
 }
 
+function hasActiveListeners() {
+  return priceListeners.size > 0 || statusListeners.size > 0 || orderListeners.size > 0;
+}
+
 export function disconnectLiveSocket() {
   if (socket) {
     socket.removeAllListeners();
+    if (socket.io && typeof socket.io.off === "function") {
+      socket.io.off("reconnect_attempt");
+    }
     socket.disconnect();
     socket = null;
   }
@@ -36,24 +43,10 @@ export function disconnectLiveSocket() {
   setStatus("disconnected");
 }
 
-function ensureSocket() {
-  const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
-  if (!token) {
-    disconnectLiveSocket();
-    return null;
-  }
-
-  if (socket && socketToken === token) {
-    return socket;
-  }
-
-  if (socket && socketToken !== token) {
-    disconnectLiveSocket();
-  }
-
+function createSocketWithToken(token) {
   socketToken = token;
   setStatus("connecting");
-  socket = io(getSocketUrl(), {
+  const nextSocket = io(getSocketUrl(), {
     transports: ["websocket", "polling"],
     auth: { token },
     reconnection: true,
@@ -61,19 +54,29 @@ function ensureSocket() {
     reconnectionDelayMax: 10000,
   });
 
-  socket.on("connect", () => {
+  if (nextSocket.io && typeof nextSocket.io.on === "function") {
+    nextSocket.io.on("reconnect_attempt", () => {
+      const latestToken = typeof window !== "undefined" ? localStorage.getItem("token") : null;
+      if (latestToken) {
+        socketToken = latestToken;
+        nextSocket.auth = { token: latestToken };
+      }
+    });
+  }
+
+  nextSocket.on("connect", () => {
     setStatus("connected");
   });
 
-  socket.on("disconnect", () => {
+  nextSocket.on("disconnect", () => {
     setStatus("disconnected");
   });
 
-  socket.on("connect_error", () => {
+  nextSocket.on("connect_error", () => {
     setStatus("error");
   });
 
-  socket.on("price_snapshot", (payload) => {
+  nextSocket.on("price_snapshot", (payload) => {
     const pricesMap = payload?.prices || payload || {};
     const seq = Number(payload?.seq || 0);
     lastSeq = seq;
@@ -82,9 +85,8 @@ function ensureSocket() {
     notifyPriceListeners();
   });
 
-  socket.on("price_update", (payload) => {
+  nextSocket.on("price_update", (payload) => {
     const seq = Number(payload?.seq || 0);
-    // Ignore stale or out-of-order updates
     if (seq > 0 && seq <= lastSeq) return;
     if (seq > 0) lastSeq = seq;
     const pricesMap = payload?.prices || payload || {};
@@ -93,11 +95,49 @@ function ensureSocket() {
     notifyPriceListeners();
   });
 
-  socket.on("order_executed", (order) => {
+  nextSocket.on("order_executed", (order) => {
     orderListeners.forEach((fn) => fn(order));
   });
 
-  return socket;
+  socket = nextSocket;
+  return nextSocket;
+}
+
+function ensureSocket() {
+  const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
+  if (!token) {
+    disconnectLiveSocket();
+    return null;
+  }
+
+  if (socket && socketToken === token) {
+    if (!socket.connected && connectionStatus !== "connecting") {
+      socket.auth = { token };
+      socket.connect();
+    }
+    return socket;
+  }
+
+  if (socket && socketToken !== token) {
+    disconnectLiveSocket();
+  }
+
+  return createSocketWithToken(token);
+}
+
+export function syncLiveSocketToken(nextToken) {
+  if (!nextToken) {
+    disconnectLiveSocket();
+    return null;
+  }
+  const tokenChanged = socketToken !== nextToken;
+  if (tokenChanged && socket) {
+    disconnectLiveSocket();
+  }
+  if (hasActiveListeners()) {
+    return ensureSocket();
+  }
+  return null;
 }
 
 export default function useLivePrices({ onOrderExecuted } = {}) {
@@ -106,8 +146,6 @@ export default function useLivePrices({ onOrderExecuted } = {}) {
   const [updatedAt, setUpdatedAt] = useState(lastUpdatedAt);
 
   useEffect(() => {
-    ensureSocket();
-
     const onPrices = (nextPrices, ts) => {
       setPrices(nextPrices);
       setUpdatedAt(ts);
@@ -119,6 +157,8 @@ export default function useLivePrices({ onOrderExecuted } = {}) {
     priceListeners.add(onPrices);
     statusListeners.add(onStatus);
     if (onOrderExecuted) orderListeners.add(onOrderExecuted);
+
+    ensureSocket();
 
     setLocalStatus(connectionStatus);
     if (Object.keys(sharedPrices).length > 0) {

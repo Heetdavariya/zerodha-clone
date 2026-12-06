@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useContext } from "react";
 import api from "../utils/api";
 import StockSearch from "../components/StockSearch";
 import useLivePrices from "../hooks/useLivePrices";
 import useMarketCatalogue from "../hooks/useMarketCatalogue";
+import GeneralContext from "../context/GeneralContext";
 
 function parseWholeQty(val) {
   if (typeof val === "number") return Number.isInteger(val) && val >= 1 ? val : null;
@@ -13,9 +14,22 @@ function parseWholeQty(val) {
   return Number.isSafeInteger(n) && n >= 1 ? n : null;
 }
 
+function generateClientIdempotencyKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `ord_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function isDefinitiveClientRejection(err) {
+  const status = err?.response?.status;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
 export default function SellActionWindow({ stockName, initialProduct = "CNC", onClose }) {
   const { prices } = useLivePrices();
   const { instruments } = useMarketCatalogue();
+  const generalCtx = useContext(GeneralContext);
 
   const [form, setForm] = useState({
     name: stockName || "",
@@ -33,10 +47,12 @@ export default function SellActionWindow({ stockName, initialProduct = "CNC", on
   const [positions, setPositions] = useState([]);
   const [stockSelected, setStockSelected] = useState(Boolean(stockName));
 
+  const isMountedRef = useRef(true);
   const closeTimerRef = useRef(null);
-  const submitControllerRef = useRef(null);
+  const pendingSubmissionRef = useRef({ fingerprint: null, key: null });
 
   useEffect(() => {
+    isMountedRef.current = true;
     const controller = new AbortController();
     setPortfolioLoading(true);
     setPortfolioError("");
@@ -45,20 +61,24 @@ export default function SellActionWindow({ stockName, initialProduct = "CNC", on
       api.get("/dashboard/positions", { signal: controller.signal }),
     ])
       .then(([hRes, pRes]) => {
-        setHoldings(hRes.data || []);
-        setPositions(pRes.data || []);
+        if (isMountedRef.current) {
+          setHoldings(hRes.data || []);
+          setPositions(pRes.data || []);
+        }
       })
       .catch((err) => {
-        if (err.name !== "CanceledError" && err.code !== "ERR_CANCELED") {
+        if (err.name !== "CanceledError" && err.code !== "ERR_CANCELED" && isMountedRef.current) {
           setPortfolioError(err.response?.data?.message || "Could not load portfolio quantities.");
         }
       })
-      .finally(() => setPortfolioLoading(false));
+      .finally(() => {
+        if (isMountedRef.current) setPortfolioLoading(false);
+      });
 
     return () => {
+      isMountedRef.current = false;
       controller.abort();
       if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-      if (submitControllerRef.current) submitControllerRef.current.abort();
     };
   }, []);
 
@@ -105,7 +125,6 @@ export default function SellActionWindow({ stockName, initialProduct = "CNC", on
 
   const handleClose = (didTrade = false) => {
     if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-    if (submitControllerRef.current) submitControllerRef.current.abort();
     onClose(didTrade);
   };
 
@@ -146,29 +165,48 @@ export default function SellActionWindow({ stockName, initialProduct = "CNC", on
       payload.price = limitPrice;
     }
 
+    const fingerprint = JSON.stringify(payload);
+    if (pendingSubmissionRef.current.fingerprint !== fingerprint || !pendingSubmissionRef.current.key) {
+      pendingSubmissionRef.current = {
+        fingerprint,
+        key: generateClientIdempotencyKey(),
+      };
+    }
+    const idempotencyKey = pendingSubmissionRef.current.key;
+
     setLoading(true);
     setMsg(null);
-    const controller = new AbortController();
-    submitControllerRef.current = controller;
-    const idempotencyKey =
-      typeof crypto !== "undefined" && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `ord_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
 
     try {
       const { data } = await api.post("/dashboard/orders", payload, {
-        signal: controller.signal,
         headers: { "X-Idempotency-Key": idempotencyKey },
       });
+      pendingSubmissionRef.current = { fingerprint: null, key: null };
+
+      if (!isMountedRef.current) {
+        generalCtx?.triggerRefresh?.();
+        return;
+      }
       setMsg({ type: "success", text: data.message });
       closeTimerRef.current = setTimeout(() => {
-        onClose(true);
+        if (isMountedRef.current) onClose(true);
       }, 1500);
     } catch (err) {
-      if (err.name === "CanceledError" || err.code === "ERR_CANCELED") return;
-      setMsg({ type: "error", text: err.response?.data?.message || "Order failed." });
+      if (isDefinitiveClientRejection(err)) {
+        pendingSubmissionRef.current = { fingerprint: null, key: null };
+      } else {
+        generalCtx?.triggerRefresh?.();
+      }
+      if (isMountedRef.current) {
+        setMsg({
+          type: "error",
+          text:
+            err.response?.data?.message ||
+            "Order request failed or timed out. If you retry, your idempotency key will prevent duplicate execution.",
+        });
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) setLoading(false);
     }
   };
 
@@ -297,6 +335,7 @@ export default function SellActionWindow({ stockName, initialProduct = "CNC", on
                     orderType: nextType,
                     price: nextType === "MARKET" && livePrice > 0 ? livePrice.toFixed(2) : p.price,
                   }));
+                  setMsg(null);
                 }}
               >
                 <option value="MARKET">MARKET</option>
@@ -310,7 +349,10 @@ export default function SellActionWindow({ stockName, initialProduct = "CNC", on
                 className="form-control"
                 value={form.product}
                 disabled={loading}
-                onChange={(e) => setForm((p) => ({ ...p, product: e.target.value }))}
+                onChange={(e) => {
+                  setForm((p) => ({ ...p, product: e.target.value }));
+                  setMsg(null);
+                }}
               >
                 <option value="CNC">CNC (Holdings)</option>
                 <option value="MIS">MIS (Positions)</option>

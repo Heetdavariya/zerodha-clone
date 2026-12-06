@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const User = require("../models/User");
 const Order = require("../models/Order");
 const Holding = require("../models/Holding");
@@ -19,6 +20,30 @@ function createHttpError(statusCode, message, errors) {
   err.statusCode = statusCode;
   if (errors) err.errors = errors;
   return err;
+}
+
+function sha256Hex(obj) {
+  return crypto.createHash("sha256").update(JSON.stringify(obj)).digest("hex");
+}
+
+function computeOrderFingerprint({ symbol, exchange, mode, product, orderType, qty, limitPricePaise }) {
+  return sha256Hex({
+    symbol,
+    exchange,
+    mode,
+    product,
+    orderType,
+    qty,
+    limitPricePaise: orderType === "LIMIT" ? limitPricePaise : null,
+  });
+}
+
+function computeDepositFingerprint(amountPaise) {
+  return sha256Hex({ type: "DEPOSIT", amountPaise });
+}
+
+function isIdempotencyDuplicateError(err) {
+  return Boolean(err && err.code === 11000 && JSON.stringify(err.keyPattern || err.message || "").includes("idempotencyKey"));
 }
 
 function parseWholeQuantity(rawQty) {
@@ -102,6 +127,16 @@ function validateOrderInput(body = {}, headerIdempotencyKey) {
     idempotencyKey = trimmedKey;
   }
 
+  const fingerprint = computeOrderFingerprint({
+    symbol: instrument.symbol,
+    exchange,
+    mode,
+    product,
+    orderType,
+    qty: qtyRes.qty,
+    limitPricePaise,
+  });
+
   return {
     instrument,
     exchange,
@@ -111,6 +146,7 @@ function validateOrderInput(body = {}, headerIdempotencyKey) {
     qty: qtyRes.qty,
     limitPricePaise,
     idempotencyKey,
+    fingerprint,
   };
 }
 
@@ -218,11 +254,31 @@ async function applySellPortfolio({ userId, symbol, product, qty, fillPricePaise
   return { qtyBefore, qtyAfter: newQty, realizedPnlPaise, proceedsPaise };
 }
 
+async function resolveExistingOrderIdempotency(userId, idempotencyKey, fingerprint, session) {
+  const existingOrder = await Order.findOne({ user: userId, idempotencyKey }).session(session || null);
+  if (!existingOrder) return null;
+
+  if (existingOrder.idempotencyFingerprint && existingOrder.idempotencyFingerprint !== fingerprint) {
+    throw createHttpError(
+      409,
+      "Idempotency key was already used with a different order payload."
+    );
+  }
+
+  const currentUser = await User.findById(userId).session(session || null);
+  return {
+    idempotent: true,
+    order: existingOrder,
+    funds: currentUser ? fromPaise(currentUser.fundsPaise) : 0,
+  };
+}
+
 async function placeOrder(userId, rawBody, { idempotencyKey: headerKey, _beforeCommitHook } = {}) {
   const input = validateOrderInput(rawBody, headerKey);
-  const { instrument, exchange, mode, product, orderType, qty, limitPricePaise, idempotencyKey } = input;
+  const { instrument, exchange, mode, product, orderType, qty, limitPricePaise, idempotencyKey, fingerprint } = input;
 
   const marketPricePaise = marketEngine.getPricePaise(instrument.symbol);
+  const placedAtSeq = marketEngine.seq;
   if (!Number.isSafeInteger(marketPricePaise) || marketPricePaise <= 0) {
     throw createHttpError(503, "Simulated market price is temporarily unavailable.");
   }
@@ -232,51 +288,127 @@ async function placeOrder(userId, rawBody, { idempotencyKey: headerKey, _beforeC
     (mode === "BUY" && marketPricePaise <= limitPricePaise) ||
     (mode === "SELL" && marketPricePaise >= limitPricePaise);
 
-  const result = await runInTransaction(async (session) => {
-    if (idempotencyKey) {
-      const existingOrder = await Order.findOne({ user: userId, idempotencyKey }).session(session);
-      if (existingOrder) {
-        const currentUser = await User.findById(userId).session(session);
-        return {
-          idempotent: true,
-          order: existingOrder,
-          funds: currentUser ? fromPaise(currentUser.fundsPaise) : 0,
-        };
-      }
-    }
-
-    if (isImmediate) {
-      const fillPricePaise = marketPricePaise;
-      const totalPaise = qty * fillPricePaise;
-      if (!Number.isSafeInteger(totalPaise)) {
-        throw createHttpError(400, "Order value exceeds safe precision limits.");
+  try {
+    return await runInTransaction(async (session) => {
+      if (idempotencyKey) {
+        const hit = await resolveExistingOrderIdempotency(userId, idempotencyKey, fingerprint, session);
+        if (hit) return hit;
       }
 
-      if (mode === "BUY") {
-        const updatedUser = await User.findOneAndUpdate(
-          { _id: userId, isActive: true, fundsPaise: { $gte: totalPaise } },
-          { $inc: { fundsPaise: -totalPaise } },
-          { new: true, session }
-        );
-        if (!updatedUser) {
-          const exists = await User.findById(userId).select("isActive").session(session);
-          if (!exists) throw createHttpError(404, "User not found.");
-          if (!exists.isActive) throw createHttpError(403, "Account is deactivated.");
-          throw createHttpError(400, "Insufficient available funds.");
+      const activeCheck = await User.findById(userId).select("isActive").session(session);
+      if (!activeCheck) throw createHttpError(404, "User not found.");
+      if (!activeCheck.isActive) throw createHttpError(403, "Account is deactivated.");
+
+      if (isImmediate) {
+        const fillPricePaise = marketPricePaise;
+        const totalPaise = qty * fillPricePaise;
+        if (!Number.isSafeInteger(totalPaise)) {
+          throw createHttpError(400, "Order value exceeds safe precision limits.");
         }
-        updatedUser.funds = fromPaise(updatedUser.fundsPaise);
-        await updatedUser.save({ session });
 
-        const balanceAfterPaise = updatedUser.fundsPaise;
-        const balanceBeforePaise = balanceAfterPaise + totalPaise;
-        const { qtyBefore, qtyAfter } = await applyBuyPortfolio({
+        if (mode === "BUY") {
+          const updatedUser = await User.findOneAndUpdate(
+            { _id: userId, isActive: true, fundsPaise: { $gte: totalPaise } },
+            { $inc: { fundsPaise: -totalPaise } },
+            { new: true, session }
+          );
+          if (!updatedUser) {
+            const exists = await User.findById(userId).select("isActive").session(session);
+            if (!exists) throw createHttpError(404, "User not found.");
+            if (!exists.isActive) throw createHttpError(403, "Account is deactivated.");
+            throw createHttpError(400, "Insufficient available funds.");
+          }
+          updatedUser.funds = fromPaise(updatedUser.fundsPaise);
+          await updatedUser.save({ session });
+
+          const balanceAfterPaise = updatedUser.fundsPaise;
+          const balanceBeforePaise = balanceAfterPaise + totalPaise;
+          const { qtyBefore, qtyAfter } = await applyBuyPortfolio({
+            userId,
+            symbol: instrument.symbol,
+            product,
+            qty,
+            fillPricePaise,
+            session,
+          });
+
+          if (typeof _beforeCommitHook === "function") {
+            await _beforeCommitHook({ stage: "before_order_create", session });
+          }
+
+          const [order] = await Order.create(
+            [
+              {
+                user: userId,
+                name: instrument.symbol,
+                exchange,
+                mode,
+                orderType,
+                product,
+                qty,
+                price: fromPaise(fillPricePaise),
+                pricePaise: fillPricePaise,
+                limitPricePaise,
+                executedPricePaise: fillPricePaise,
+                totalPaise,
+                realizedPnlPaise: 0,
+                status: "EXECUTED",
+                createdAtSeq: placedAtSeq,
+                executedAt: new Date(),
+                ...(idempotencyKey
+                  ? { idempotencyKey, idempotencyFingerprint: fingerprint }
+                  : {}),
+              },
+            ],
+            { session }
+          );
+
+          await LedgerEntry.create(
+            [
+              {
+                user: userId,
+                order: order._id,
+                type: "ORDER_BUY",
+                symbol: instrument.symbol,
+                product,
+                amountPaise: -totalPaise,
+                balanceBeforePaise,
+                balanceAfterPaise,
+                reservedBeforePaise: updatedUser.reservedFundsPaise,
+                reservedAfterPaise: updatedUser.reservedFundsPaise,
+                qtyBefore,
+                qtyAfter,
+                realizedPnlPaise: 0,
+                description: `Bought ${qty} ${instrument.symbol} (${product} ${orderType}) @ ${formatINR(fillPricePaise)}`,
+              },
+            ],
+            { session }
+          );
+
+          return { idempotent: false, order, funds: updatedUser.funds };
+        }
+
+        // Immediate SELL
+        const { qtyBefore, qtyAfter, realizedPnlPaise, proceedsPaise } = await applySellPortfolio({
           userId,
           symbol: instrument.symbol,
           product,
           qty,
           fillPricePaise,
+          fromReserved: false,
           session,
         });
+
+        const updatedUser = await User.findOneAndUpdate(
+          { _id: userId, isActive: true },
+          { $inc: { fundsPaise: proceedsPaise } },
+          { new: true, session }
+        );
+        if (!updatedUser) {
+          throw createHttpError(403, "Account not found or deactivated.");
+        }
+        updatedUser.funds = fromPaise(updatedUser.fundsPaise);
+        await updatedUser.save({ session });
 
         if (typeof _beforeCommitHook === "function") {
           await _beforeCommitHook({ stage: "before_order_create", session });
@@ -296,11 +428,14 @@ async function placeOrder(userId, rawBody, { idempotencyKey: headerKey, _beforeC
               pricePaise: fillPricePaise,
               limitPricePaise,
               executedPricePaise: fillPricePaise,
-              totalPaise,
-              realizedPnlPaise: 0,
+              totalPaise: proceedsPaise,
+              realizedPnlPaise,
               status: "EXECUTED",
+              createdAtSeq: placedAtSeq,
               executedAt: new Date(),
-              ...(idempotencyKey ? { idempotencyKey } : {}),
+              ...(idempotencyKey
+                ? { idempotencyKey, idempotencyFingerprint: fingerprint }
+                : {}),
             },
           ],
           { session }
@@ -311,18 +446,18 @@ async function placeOrder(userId, rawBody, { idempotencyKey: headerKey, _beforeC
             {
               user: userId,
               order: order._id,
-              type: "ORDER_BUY",
+              type: "ORDER_SELL",
               symbol: instrument.symbol,
               product,
-              amountPaise: -totalPaise,
-              balanceBeforePaise,
-              balanceAfterPaise,
+              amountPaise: proceedsPaise,
+              balanceBeforePaise: updatedUser.fundsPaise - proceedsPaise,
+              balanceAfterPaise: updatedUser.fundsPaise,
               reservedBeforePaise: updatedUser.reservedFundsPaise,
               reservedAfterPaise: updatedUser.reservedFundsPaise,
               qtyBefore,
               qtyAfter,
-              realizedPnlPaise: 0,
-              description: `Bought ${qty} ${instrument.symbol} (${product} ${orderType}) @ ${formatINR(fillPricePaise)}`,
+              realizedPnlPaise,
+              description: `Sold ${qty} ${instrument.symbol} (${product} ${orderType}) @ ${formatINR(fillPricePaise)}`,
             },
           ],
           { session }
@@ -331,101 +466,96 @@ async function placeOrder(userId, rawBody, { idempotencyKey: headerKey, _beforeC
         return { idempotent: false, order, funds: updatedUser.funds };
       }
 
-      // Immediate SELL
-      const { qtyBefore, qtyAfter, realizedPnlPaise, proceedsPaise } = await applySellPortfolio({
-        userId,
-        symbol: instrument.symbol,
-        product,
-        qty,
-        fillPricePaise,
-        fromReserved: false,
-        session,
-      });
-
-      const updatedUser = await User.findOneAndUpdate(
-        { _id: userId, isActive: true },
-        { $inc: { fundsPaise: proceedsPaise } },
-        { new: true, session }
-      );
-      if (!updatedUser) {
-        throw createHttpError(403, "Account not found or deactivated.");
-      }
-      updatedUser.funds = fromPaise(updatedUser.fundsPaise);
-      await updatedUser.save({ session });
-
-      if (typeof _beforeCommitHook === "function") {
-        await _beforeCommitHook({ stage: "before_order_create", session });
+      // Pending LIMIT order (OPEN)
+      const reservePaise = qty * limitPricePaise;
+      if (!Number.isSafeInteger(reservePaise)) {
+        throw createHttpError(400, "Order value exceeds safe precision limits.");
       }
 
-      const [order] = await Order.create(
-        [
-          {
-            user: userId,
-            name: instrument.symbol,
-            exchange,
-            mode,
-            orderType,
-            product,
-            qty,
-            price: fromPaise(fillPricePaise),
-            pricePaise: fillPricePaise,
-            limitPricePaise,
-            executedPricePaise: fillPricePaise,
-            totalPaise: proceedsPaise,
-            realizedPnlPaise,
-            status: "EXECUTED",
-            executedAt: new Date(),
-            ...(idempotencyKey ? { idempotencyKey } : {}),
-          },
-        ],
-        { session }
-      );
+      if (mode === "BUY") {
+        const updatedUser = await User.findOneAndUpdate(
+          { _id: userId, isActive: true, fundsPaise: { $gte: reservePaise } },
+          { $inc: { fundsPaise: -reservePaise, reservedFundsPaise: reservePaise } },
+          { new: true, session }
+        );
+        if (!updatedUser) {
+          const exists = await User.findById(userId).select("isActive").session(session);
+          if (!exists) throw createHttpError(404, "User not found.");
+          if (!exists.isActive) throw createHttpError(403, "Account is deactivated.");
+          throw createHttpError(400, "Insufficient available funds for limit order.");
+        }
+        updatedUser.funds = fromPaise(updatedUser.fundsPaise);
+        await updatedUser.save({ session });
 
-      await LedgerEntry.create(
-        [
-          {
-            user: userId,
-            order: order._id,
-            type: "ORDER_SELL",
-            symbol: instrument.symbol,
-            product,
-            amountPaise: proceedsPaise,
-            balanceBeforePaise: updatedUser.fundsPaise - proceedsPaise,
-            balanceAfterPaise: updatedUser.fundsPaise,
-            reservedBeforePaise: updatedUser.reservedFundsPaise,
-            reservedAfterPaise: updatedUser.reservedFundsPaise,
-            qtyBefore,
-            qtyAfter,
-            realizedPnlPaise,
-            description: `Sold ${qty} ${instrument.symbol} (${product} ${orderType}) @ ${formatINR(fillPricePaise)}`,
-          },
-        ],
-        { session }
-      );
+        if (typeof _beforeCommitHook === "function") {
+          await _beforeCommitHook({ stage: "before_order_create", session });
+        }
 
-      return { idempotent: false, order, funds: updatedUser.funds };
-    }
+        const [order] = await Order.create(
+          [
+            {
+              user: userId,
+              name: instrument.symbol,
+              exchange,
+              mode,
+              orderType: "LIMIT",
+              product,
+              qty,
+              price: fromPaise(limitPricePaise),
+              pricePaise: limitPricePaise,
+              limitPricePaise,
+              executedPricePaise: null,
+              totalPaise: reservePaise,
+              realizedPnlPaise: 0,
+              status: "OPEN",
+              createdAtSeq: placedAtSeq,
+              ...(idempotencyKey
+                ? { idempotencyKey, idempotencyFingerprint: fingerprint }
+                : {}),
+            },
+          ],
+          { session }
+        );
 
-    // Pending LIMIT order (OPEN)
-    const reservePaise = qty * limitPricePaise;
-    if (!Number.isSafeInteger(reservePaise)) {
-      throw createHttpError(400, "Order value exceeds safe precision limits.");
-    }
+        await LedgerEntry.create(
+          [
+            {
+              user: userId,
+              order: order._id,
+              type: "ORDER_RESERVE",
+              symbol: instrument.symbol,
+              product,
+              amountPaise: 0,
+              balanceBeforePaise: updatedUser.fundsPaise + reservePaise,
+              balanceAfterPaise: updatedUser.fundsPaise,
+              reservedBeforePaise: updatedUser.reservedFundsPaise - reservePaise,
+              reservedAfterPaise: updatedUser.reservedFundsPaise,
+              qtyBefore: null,
+              qtyAfter: null,
+              realizedPnlPaise: 0,
+              description: `Reserved ${formatINR(reservePaise)} for OPEN BUY LIMIT ${qty} ${instrument.symbol} @ ${formatINR(limitPricePaise)}`,
+            },
+          ],
+          { session }
+        );
 
-    if (mode === "BUY") {
-      const updatedUser = await User.findOneAndUpdate(
-        { _id: userId, isActive: true, fundsPaise: { $gte: reservePaise } },
-        { $inc: { fundsPaise: -reservePaise, reservedFundsPaise: reservePaise } },
-        { new: true, session }
-      );
-      if (!updatedUser) {
-        const exists = await User.findById(userId).select("isActive").session(session);
-        if (!exists) throw createHttpError(404, "User not found.");
-        if (!exists.isActive) throw createHttpError(403, "Account is deactivated.");
-        throw createHttpError(400, "Insufficient available funds for limit order.");
+        return { idempotent: false, order, funds: updatedUser.funds };
       }
-      updatedUser.funds = fromPaise(updatedUser.fundsPaise);
-      await updatedUser.save({ session });
+
+      // Pending SELL LIMIT: reserve shares in matching Holding/Position
+      const Model = getPortfolioModel(product);
+      const filter = getPortfolioFilter(userId, instrument.symbol, product);
+      const portfolio = await Model.findOne(filter).session(session);
+      const availableQty = portfolio ? portfolio.qty - (portfolio.reservedQty || 0) : 0;
+      if (!portfolio || availableQty < qty) {
+        throw createHttpError(
+          400,
+          `Insufficient available ${product === "MIS" ? "MIS position" : "CNC holding"} quantity (available: ${availableQty}).`
+        );
+      }
+
+      portfolio.reservedQty = (portfolio.reservedQty || 0) + qty;
+      await portfolio.save({ session });
 
       if (typeof _beforeCommitHook === "function") {
         await _beforeCommitHook({ stage: "before_order_create", session });
@@ -448,83 +578,76 @@ async function placeOrder(userId, rawBody, { idempotencyKey: headerKey, _beforeC
             totalPaise: reservePaise,
             realizedPnlPaise: 0,
             status: "OPEN",
-            ...(idempotencyKey ? { idempotencyKey } : {}),
+            createdAtSeq: placedAtSeq,
+            ...(idempotencyKey
+              ? { idempotencyKey, idempotencyFingerprint: fingerprint }
+              : {}),
           },
         ],
         { session }
       );
 
-      await LedgerEntry.create(
-        [
-          {
-            user: userId,
-            order: order._id,
-            type: "ORDER_RESERVE",
-            symbol: instrument.symbol,
-            product,
-            amountPaise: 0,
-            balanceBeforePaise: updatedUser.fundsPaise + reservePaise,
-            balanceAfterPaise: updatedUser.fundsPaise,
-            reservedBeforePaise: updatedUser.reservedFundsPaise - reservePaise,
-            reservedAfterPaise: updatedUser.reservedFundsPaise,
-            qtyBefore: null,
-            qtyAfter: null,
-            realizedPnlPaise: 0,
-            description: `Reserved ${formatINR(reservePaise)} for OPEN BUY LIMIT ${qty} ${instrument.symbol} @ ${formatINR(limitPricePaise)}`,
-          },
-        ],
-        { session }
-      );
-
-      return { idempotent: false, order, funds: updatedUser.funds };
+      return { idempotent: false, order, funds: null };
+    });
+  } catch (err) {
+    if (idempotencyKey && isIdempotencyDuplicateError(err)) {
+      const hit = await resolveExistingOrderIdempotency(userId, idempotencyKey, fingerprint, null);
+      if (hit) return hit;
     }
+    throw err;
+  }
+}
 
-    // Pending SELL LIMIT: reserve shares in matching Holding/Position
-    const Model = getPortfolioModel(product);
-    const filter = getPortfolioFilter(userId, instrument.symbol, product);
-    const portfolio = await Model.findOne(filter).session(session);
-    const availableQty = portfolio ? portfolio.qty - (portfolio.reservedQty || 0) : 0;
-    if (!portfolio || availableQty < qty) {
-      throw createHttpError(
-        400,
-        `Insufficient available ${product === "MIS" ? "MIS position" : "CNC holding"} quantity (available: ${availableQty}).`
-      );
+async function releaseOrderReservation(order, session, descriptionPrefix) {
+  if (order.mode === "BUY") {
+    const releasePaise = order.totalPaise;
+    const updatedUser = await User.findOneAndUpdate(
+      { _id: order.user, reservedFundsPaise: { $gte: releasePaise } },
+      { $inc: { fundsPaise: releasePaise, reservedFundsPaise: -releasePaise } },
+      { new: true, session }
+    );
+    if (!updatedUser) {
+      throw createHttpError(409, "Reserved funds mismatch while cancelling order.");
     }
+    updatedUser.funds = fromPaise(updatedUser.fundsPaise);
+    await updatedUser.save({ session });
 
-    portfolio.reservedQty = (portfolio.reservedQty || 0) + qty;
-    await portfolio.save({ session });
-
-    if (typeof _beforeCommitHook === "function") {
-      await _beforeCommitHook({ stage: "before_order_create", session });
-    }
-
-    const [order] = await Order.create(
+    await LedgerEntry.create(
       [
         {
-          user: userId,
-          name: instrument.symbol,
-          exchange,
-          mode,
-          orderType: "LIMIT",
-          product,
-          qty,
-          price: fromPaise(limitPricePaise),
-          pricePaise: limitPricePaise,
-          limitPricePaise,
-          executedPricePaise: null,
-          totalPaise: reservePaise,
+          user: order.user,
+          order: order._id,
+          type: "ORDER_RELEASE",
+          symbol: order.name,
+          product: order.product,
+          amountPaise: 0,
+          balanceBeforePaise: updatedUser.fundsPaise - releasePaise,
+          balanceAfterPaise: updatedUser.fundsPaise,
+          reservedBeforePaise: updatedUser.reservedFundsPaise + releasePaise,
+          reservedAfterPaise: updatedUser.reservedFundsPaise,
+          qtyBefore: null,
+          qtyAfter: null,
           realizedPnlPaise: 0,
-          status: "OPEN",
-          ...(idempotencyKey ? { idempotencyKey } : {}),
+          description: `${descriptionPrefix || "Released"} ${formatINR(releasePaise)} from cancelled BUY LIMIT ${order.name}`,
         },
       ],
       { session }
     );
-
-    return { idempotent: false, order, funds: null };
-  });
-
-  return result;
+  } else {
+    const Model = getPortfolioModel(order.product);
+    const filter = {
+      ...getPortfolioFilter(order.user, order.name, order.product),
+      reservedQty: { $gte: order.qty },
+    };
+    const portfolio = await Model.findOneAndUpdate(
+      filter,
+      { $inc: { reservedQty: -order.qty } },
+      { new: true, session }
+    );
+    if (!portfolio) {
+      throw createHttpError(409, "Reserved quantity mismatch while cancelling sell order.");
+    }
+  }
 }
 
 async function cancelOrder(userId, orderId) {
@@ -533,6 +656,10 @@ async function cancelOrder(userId, orderId) {
   }
 
   return runInTransaction(async (session) => {
+    const user = await User.findById(userId).select("isActive").session(session);
+    if (!user) throw createHttpError(404, "User not found.");
+    if (!user.isActive) throw createHttpError(403, "Account is deactivated.");
+
     const existing = await Order.findOne({ _id: orderId, user: userId }).session(session);
     if (!existing) {
       throw createHttpError(404, "Order not found.");
@@ -553,70 +680,55 @@ async function cancelOrder(userId, orderId) {
       throw createHttpError(409, "Order could not be cancelled because its status changed.");
     }
 
-    if (cancelledOrder.mode === "BUY") {
-      const releasePaise = cancelledOrder.totalPaise;
-      const updatedUser = await User.findOneAndUpdate(
-        { _id: userId, reservedFundsPaise: { $gte: releasePaise } },
-        { $inc: { fundsPaise: releasePaise, reservedFundsPaise: -releasePaise } },
-        { new: true, session }
-      );
-      if (!updatedUser) {
-        throw createHttpError(409, "Reserved funds mismatch while cancelling order.");
-      }
-      updatedUser.funds = fromPaise(updatedUser.fundsPaise);
-      await updatedUser.save({ session });
-
-      await LedgerEntry.create(
-        [
-          {
-            user: userId,
-            order: cancelledOrder._id,
-            type: "ORDER_RELEASE",
-            symbol: cancelledOrder.name,
-            product: cancelledOrder.product,
-            amountPaise: 0,
-            balanceBeforePaise: updatedUser.fundsPaise - releasePaise,
-            balanceAfterPaise: updatedUser.fundsPaise,
-            reservedBeforePaise: updatedUser.reservedFundsPaise + releasePaise,
-            reservedAfterPaise: updatedUser.reservedFundsPaise,
-            qtyBefore: null,
-            qtyAfter: null,
-            realizedPnlPaise: 0,
-            description: `Released ${formatINR(releasePaise)} from cancelled BUY LIMIT ${cancelledOrder.name}`,
-          },
-        ],
-        { session }
-      );
-    } else {
-      const Model = getPortfolioModel(cancelledOrder.product);
-      const filter = {
-        ...getPortfolioFilter(userId, cancelledOrder.name, cancelledOrder.product),
-        reservedQty: { $gte: cancelledOrder.qty },
-      };
-      const portfolio = await Model.findOneAndUpdate(
-        filter,
-        { $inc: { reservedQty: -cancelledOrder.qty } },
-        { new: true, session }
-      );
-      if (!portfolio) {
-        throw createHttpError(409, "Reserved quantity mismatch while cancelling sell order.");
-      }
-    }
-
+    await releaseOrderReservation(cancelledOrder, session, "Released");
     return cancelledOrder;
   });
 }
 
-async function matchOpenLimitOrdersForSymbol(symbol, marketPricePaise) {
+async function cancelOpenOrdersForUser(userId, session, reason = "Cancelled because account was deactivated.") {
+  const openOrders = await Order.find({ user: userId, status: "OPEN" })
+    .sort({ createdAt: 1 })
+    .session(session);
+
+  const cancelled = [];
+  for (const ord of openOrders) {
+    const cancelledOrder = await Order.findOneAndUpdate(
+      { _id: ord._id, user: userId, status: "OPEN" },
+      {
+        $set: {
+          status: "CANCELLED",
+          cancelledAt: new Date(),
+          rejectionReason: reason,
+        },
+      },
+      { new: true, session }
+    );
+    if (!cancelledOrder) continue;
+    await releaseOrderReservation(cancelledOrder, session, "Account deactivation released");
+    cancelled.push(cancelledOrder);
+  }
+  return cancelled;
+}
+
+async function matchOpenLimitOrdersForSymbol(
+  symbol,
+  marketPricePaise,
+  { seq = null, timestamp = null, minPricePaise = null, maxPricePaise = null, _beforeUserCreditHook = null } = {}
+) {
+  const buyCheckPricePaise = minPricePaise ?? marketPricePaise;
+  const sellCheckPricePaise = maxPricePaise ?? marketPricePaise;
+
   const candidates = await Order.find({
     status: "OPEN",
     orderType: "LIMIT",
     name: symbol,
     $or: [
-      { mode: "BUY", limitPricePaise: { $gte: marketPricePaise } },
-      { mode: "SELL", limitPricePaise: { $lte: marketPricePaise } },
+      { mode: "BUY", limitPricePaise: { $gte: buyCheckPricePaise } },
+      { mode: "SELL", limitPricePaise: { $lte: sellCheckPricePaise } },
     ],
-  }).select("_id");
+  })
+    .sort({ createdAt: 1, _id: 1 })
+    .select("_id");
 
   const executed = [];
   for (const candidate of candidates) {
@@ -625,11 +737,25 @@ async function matchOpenLimitOrdersForSymbol(symbol, marketPricePaise) {
         const order = await Order.findOne({ _id: candidate._id, status: "OPEN" }).session(session);
         if (!order) return null;
 
-        if (order.mode === "BUY" && marketPricePaise > order.limitPricePaise) return null;
-        if (order.mode === "SELL" && marketPricePaise < order.limitPricePaise) return null;
+        // Do not execute orders using price events from before the order existed
+        if (typeof seq === "number" && order.createdAtSeq !== null && order.createdAtSeq !== undefined) {
+          if (seq <= order.createdAtSeq) return null;
+        }
+        if (timestamp instanceof Date && order.createdAt && order.createdAt > timestamp) {
+          return null;
+        }
 
-        const fillPricePaise = marketPricePaise;
+        // Verify user exists and is active BEFORE mutating portfolio or funds
+        const userRecord = await User.findById(order.user).select("isActive").session(session);
+        if (!userRecord || !userRecord.isActive) {
+          throw createHttpError(403, "Cannot execute pending order for inactive or missing account.");
+        }
+
         if (order.mode === "BUY") {
+          if (buyCheckPricePaise > order.limitPricePaise) return null;
+          const fillPricePaise =
+            marketPricePaise <= order.limitPricePaise ? marketPricePaise : buyCheckPricePaise;
+
           const reservedPaise = order.totalPaise;
           const actualCostPaise = order.qty * fillPricePaise;
           const refundPaise = reservedPaise - actualCostPaise;
@@ -639,7 +765,9 @@ async function matchOpenLimitOrdersForSymbol(symbol, marketPricePaise) {
             { $inc: { reservedFundsPaise: -reservedPaise, fundsPaise: refundPaise } },
             { new: true, session }
           );
-          if (!updatedUser) return null;
+          if (!updatedUser) {
+            throw createHttpError(409, "Account became inactive or reserved funds mismatch during BUY LIMIT execution.");
+          }
           updatedUser.funds = fromPaise(updatedUser.fundsPaise);
           await updatedUser.save({ session });
 
@@ -686,6 +814,10 @@ async function matchOpenLimitOrdersForSymbol(symbol, marketPricePaise) {
         }
 
         // SELL LIMIT execution
+        if (sellCheckPricePaise < order.limitPricePaise) return null;
+        const fillPricePaise =
+          marketPricePaise >= order.limitPricePaise ? marketPricePaise : sellCheckPricePaise;
+
         const { qtyBefore, qtyAfter, realizedPnlPaise, proceedsPaise } = await applySellPortfolio({
           userId: order.user,
           symbol: order.name,
@@ -696,12 +828,18 @@ async function matchOpenLimitOrdersForSymbol(symbol, marketPricePaise) {
           session,
         });
 
+        if (typeof _beforeUserCreditHook === "function") {
+          await _beforeUserCreditHook({ order, session });
+        }
+
         const updatedUser = await User.findOneAndUpdate(
           { _id: order.user, isActive: true },
           { $inc: { fundsPaise: proceedsPaise } },
           { new: true, session }
         );
-        if (!updatedUser) return null;
+        if (!updatedUser) {
+          throw createHttpError(409, "Account became inactive or missing during SELL LIMIT execution.");
+        }
         updatedUser.funds = fromPaise(updatedUser.fundsPaise);
         await updatedUser.save({ session });
 
@@ -741,14 +879,14 @@ async function matchOpenLimitOrdersForSymbol(symbol, marketPricePaise) {
       if (filled) executed.push(filled);
     } catch (err) {
       if (process.env.NODE_ENV !== "test") {
-        console.error(`Limit order match error (${candidate._id}):`, err.message);
+        console.error(`Limit order match aborted (${candidate._id}):`, err.message);
       }
     }
   }
   return executed;
 }
 
-async function matchAllOpenLimitOrders(updates) {
+async function matchAllOpenLimitOrders(updates, meta = {}) {
   const entries = Object.entries(updates || {});
   if (entries.length === 0) return [];
   const openOrders = await Order.find({ status: "OPEN", orderType: "LIMIT" })
@@ -760,9 +898,11 @@ async function matchAllOpenLimitOrders(updates) {
   for (const ord of openOrders) {
     const q = updates[ord.name];
     if (!q) continue;
+    const buyPrice = q.minPricePaise ?? q.pricePaise;
+    const sellPrice = q.maxPricePaise ?? q.pricePaise;
     if (
-      (ord.mode === "BUY" && q.pricePaise <= ord.limitPricePaise) ||
-      (ord.mode === "SELL" && q.pricePaise >= ord.limitPricePaise)
+      (ord.mode === "BUY" && buyPrice <= ord.limitPricePaise) ||
+      (ord.mode === "SELL" && sellPrice >= ord.limitPricePaise)
     ) {
       matchedSymbols.add(ord.name);
     }
@@ -772,10 +912,38 @@ async function matchAllOpenLimitOrders(updates) {
   for (const sym of matchedSymbols) {
     const quote = updates[sym];
     if (!quote) continue;
-    const execs = await matchOpenLimitOrdersForSymbol(sym, quote.pricePaise);
+    const execs = await matchOpenLimitOrdersForSymbol(sym, quote.pricePaise, {
+      seq: meta.seq,
+      timestamp: meta.timestamp,
+      minPricePaise: quote.minPricePaise ?? quote.pricePaise,
+      maxPricePaise: quote.maxPricePaise ?? quote.pricePaise,
+    });
     allExecuted.push(...execs);
   }
   return allExecuted;
+}
+
+async function resolveExistingDepositIdempotency(userId, idempotencyKey, fingerprint, session) {
+  const existingEntry = await LedgerEntry.findOne({
+    user: userId,
+    idempotencyKey,
+  }).session(session || null);
+  if (!existingEntry) return null;
+
+  if (existingEntry.idempotencyFingerprint && existingEntry.idempotencyFingerprint !== fingerprint) {
+    throw createHttpError(
+      409,
+      "Idempotency key was already used with a different deposit amount."
+    );
+  }
+
+  const user = await User.findById(userId).session(session || null);
+  return {
+    idempotent: true,
+    funds: user ? fromPaise(user.fundsPaise) : 0,
+    reservedFunds: user ? fromPaise(user.reservedFundsPaise) : 0,
+    entry: existingEntry.toDTO(),
+  };
 }
 
 async function addVirtualFunds(userId, rawAmount, { idempotencyKey } = {}) {
@@ -788,68 +956,68 @@ async function addVirtualFunds(userId, rawAmount, { idempotencyKey } = {}) {
     throw createHttpError(400, amountRes.error);
   }
   const amountPaise = amountRes.paise;
+  const fingerprint = computeDepositFingerprint(amountPaise);
 
   let validatedKey;
   if (idempotencyKey !== undefined && idempotencyKey !== null && idempotencyKey !== "") {
-    if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length < 8) {
-      throw createHttpError(400, "Idempotency key must be at least 8 characters.");
+    if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length < 8 || idempotencyKey.trim().length > 128) {
+      throw createHttpError(400, "Idempotency key must be 8–128 characters.");
     }
     validatedKey = idempotencyKey.trim();
   }
 
-  return runInTransaction(async (session) => {
-    if (validatedKey) {
-      const existingEntry = await LedgerEntry.findOne({
-        user: userId,
-        idempotencyKey: validatedKey,
-      }).session(session);
-      if (existingEntry) {
-        const user = await User.findById(userId).session(session);
-        return {
-          idempotent: true,
-          funds: user ? fromPaise(user.fundsPaise) : 0,
-          reservedFunds: user ? fromPaise(user.reservedFundsPaise) : 0,
-          entry: existingEntry.toDTO(),
-        };
+  try {
+    return await runInTransaction(async (session) => {
+      if (validatedKey) {
+        const hit = await resolveExistingDepositIdempotency(userId, validatedKey, fingerprint, session);
+        if (hit) return hit;
       }
+
+      const updatedUser = await User.findOneAndUpdate(
+        { _id: userId, isActive: true },
+        { $inc: { fundsPaise: amountPaise } },
+        { new: true, session }
+      );
+      if (!updatedUser) {
+        throw createHttpError(403, "Account not found or deactivated.");
+      }
+      updatedUser.funds = fromPaise(updatedUser.fundsPaise);
+      await updatedUser.save({ session });
+
+      const [entry] = await LedgerEntry.create(
+        [
+          {
+            user: userId,
+            type: "DEPOSIT",
+            amountPaise,
+            balanceBeforePaise: updatedUser.fundsPaise - amountPaise,
+            balanceAfterPaise: updatedUser.fundsPaise,
+            reservedBeforePaise: updatedUser.reservedFundsPaise,
+            reservedAfterPaise: updatedUser.reservedFundsPaise,
+            realizedPnlPaise: 0,
+            ...(validatedKey
+              ? { idempotencyKey: validatedKey, idempotencyFingerprint: fingerprint }
+              : {}),
+            description: `Added ${formatINR(amountPaise)} virtual funds`,
+          },
+        ],
+        { session }
+      );
+
+      return {
+        idempotent: false,
+        funds: updatedUser.funds,
+        reservedFunds: fromPaise(updatedUser.reservedFundsPaise),
+        entry: entry.toDTO(),
+      };
+    });
+  } catch (err) {
+    if (validatedKey && isIdempotencyDuplicateError(err)) {
+      const hit = await resolveExistingDepositIdempotency(userId, validatedKey, fingerprint, null);
+      if (hit) return hit;
     }
-
-    const updatedUser = await User.findOneAndUpdate(
-      { _id: userId, isActive: true },
-      { $inc: { fundsPaise: amountPaise } },
-      { new: true, session }
-    );
-    if (!updatedUser) {
-      throw createHttpError(403, "Account not found or deactivated.");
-    }
-    updatedUser.funds = fromPaise(updatedUser.fundsPaise);
-    await updatedUser.save({ session });
-
-    const [entry] = await LedgerEntry.create(
-      [
-        {
-          user: userId,
-          type: "DEPOSIT",
-          amountPaise,
-          balanceBeforePaise: updatedUser.fundsPaise - amountPaise,
-          balanceAfterPaise: updatedUser.fundsPaise,
-          reservedBeforePaise: updatedUser.reservedFundsPaise,
-          reservedAfterPaise: updatedUser.reservedFundsPaise,
-          realizedPnlPaise: 0,
-          ...(validatedKey ? { idempotencyKey: validatedKey } : {}),
-          description: `Added ${formatINR(amountPaise)} virtual funds`,
-        },
-      ],
-      { session }
-    );
-
-    return {
-      idempotent: false,
-      funds: updatedUser.funds,
-      reservedFunds: fromPaise(updatedUser.reservedFundsPaise),
-      entry: entry.toDTO(),
-    };
-  });
+    throw err;
+  }
 }
 
 async function reconcileUserAccount(userId) {
@@ -875,6 +1043,7 @@ module.exports = {
   validateOrderInput,
   placeOrder,
   cancelOrder,
+  cancelOpenOrdersForUser,
   matchOpenLimitOrdersForSymbol,
   matchAllOpenLimitOrders,
   addVirtualFunds,

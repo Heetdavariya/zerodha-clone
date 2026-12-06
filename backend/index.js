@@ -6,7 +6,7 @@ const { createApp } = require("./app");
 const { setupSocket } = require("./socket");
 const { syncInstruments } = require("./models/Instrument");
 const { marketEngine } = require("./services/marketEngine");
-const { matchAllOpenLimitOrders } = require("./services/orderService");
+const { SerializedOrderMatcher } = require("./services/orderMatcher");
 
 const config = validateEnv();
 const app = createApp({ allowedOrigins: config.allowedOrigins });
@@ -17,20 +17,12 @@ const { disconnectUserSockets, emitOrderExecuted, closeSocket } = setupSocket(se
 
 app.set("disconnectUserSockets", disconnectUserSockets);
 
-let isMatchingOrders = false;
-const stopOrderMatcher = marketEngine.onTick(async (updates) => {
-  if (isMatchingOrders) return;
-  isMatchingOrders = true;
-  try {
-    const executed = await matchAllOpenLimitOrders(updates);
-    for (const order of executed) {
-      emitOrderExecuted(order);
-    }
-  } catch (err) {
-    console.error("Limit order matcher tick error:", err.message);
-  } finally {
-    isMatchingOrders = false;
-  }
+const orderMatcher = new SerializedOrderMatcher({
+  onExecuted: (order) => emitOrderExecuted(order),
+});
+
+const stopOrderMatcher = marketEngine.onTick((updates, seq) => {
+  orderMatcher.enqueueTick(updates, { seq, timestamp: new Date() });
 });
 
 let shuttingDown = false;
@@ -40,6 +32,7 @@ async function shutdown(signal) {
   console.log(`Received ${signal}, shutting down gracefully...`);
   stopOrderMatcher();
   marketEngine.stop();
+  await orderMatcher.flush().catch(() => {});
   closeSocket();
   server.close(async () => {
     await mongoose.connection.close().catch(() => {});

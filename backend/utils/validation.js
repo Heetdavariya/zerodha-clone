@@ -2,14 +2,19 @@ const mongoose = require("mongoose");
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PHONE_REGEX = /^\+?[0-9\s-]{7,15}$/;
+const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
 
 const PASSWORD_POLICY_MESSAGE =
   "Password must be 8–128 characters and include at least 1 uppercase letter, 1 lowercase letter, and 1 number.";
 
 function isValidObjectId(id) {
   if (!id || typeof id !== "string") return false;
-  if (!mongoose.Types.ObjectId.isValid(id)) return false;
-  return String(new mongoose.Types.ObjectId(id)) === id;
+  return OBJECT_ID_HEX_REGEX.test(id) && mongoose.Types.ObjectId.isValid(id);
+}
+
+function normalizeObjectId(id) {
+  if (!isValidObjectId(id)) return null;
+  return id.toLowerCase();
 }
 
 function escapeRegex(value) {
@@ -71,6 +76,7 @@ function parsePositiveInt(raw, fallback, { min = 1, max = 100 } = {}) {
 module.exports = {
   PASSWORD_POLICY_MESSAGE,
   isValidObjectId,
+  normalizeObjectId,
   escapeRegex,
   validateName,
   validateEmail,

@@ -24,7 +24,7 @@ export default function Positions() {
     setError("");
     api
       .get("/dashboard/positions")
-      .then(({ data }) => setPositions(data || []))
+      .then(({ data }) => setPositions(Array.isArray(data) ? data : []))
       .catch((err) => setError(err.response?.data?.message || "Failed to load positions."))
       .finally(() => setLoading(false));
   }, []);

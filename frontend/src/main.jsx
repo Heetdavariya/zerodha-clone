@@ -22,8 +22,40 @@ import AdminOrders from "./admin/AdminOrders";
 
 import "./index.css";
 
+function SessionRecovery({ message, onRetry, onLogout }) {
+  return (
+    <div
+      role="alert"
+      style={{
+        minHeight: "100vh",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 24,
+        background: "var(--bg-secondary)",
+      }}
+    >
+      <div className="card" style={{ maxWidth: 420, width: "100%", padding: 28, textAlign: "center" }}>
+        <div style={{ fontSize: 32, color: "var(--zerodha-orange)", marginBottom: 10 }}>
+          <i className="fa fa-wifi" aria-hidden="true" />
+        </div>
+        <h2 style={{ fontSize: 19, fontWeight: 700, marginBottom: 8 }}>Session check unavailable</h2>
+        <p style={{ fontSize: 13.5, color: "var(--text-secondary)", marginBottom: 20 }}>{message}</p>
+        <div style={{ display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
+          <button type="button" className="btn btn-primary btn-sm" onClick={onRetry}>
+            Retry verification
+          </button>
+          <button type="button" className="btn btn-outline btn-sm" onClick={onLogout}>
+            Sign out
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const ProtectedRoute = ({ children }) => {
-  const { user, loading } = useAuth();
+  const { user, loading, authError, retrySession, logout } = useAuth();
   if (loading) {
     return (
       <div className="page-loader">
@@ -31,18 +63,24 @@ const ProtectedRoute = ({ children }) => {
       </div>
     );
   }
+  if (authError && !user) {
+    return <SessionRecovery message={authError} onRetry={retrySession} onLogout={logout} />;
+  }
   if (!user) return <Navigate to="/login" replace />;
   return children;
 };
 
 const AdminRoute = ({ children }) => {
-  const { user, loading } = useAuth();
+  const { user, loading, authError, retrySession, logout } = useAuth();
   if (loading) {
     return (
       <div className="page-loader">
         <div className="spinner" />
       </div>
     );
+  }
+  if (authError && !user) {
+    return <SessionRecovery message={authError} onRetry={retrySession} onLogout={logout} />;
   }
   if (!user) return <Navigate to="/login" replace />;
   if (user.role !== "admin") return <Navigate to="/dashboard" replace />;

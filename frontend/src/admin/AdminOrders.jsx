@@ -56,7 +56,7 @@ export default function AdminOrders() {
       if (err.name === "CanceledError" || err.code === "ERR_CANCELED") return;
       setError(err.response?.data?.message || "Failed to load orders.");
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) setLoading(false);
     }
   }, [page, debouncedSearch, modeFilter, statusFilter]);
 

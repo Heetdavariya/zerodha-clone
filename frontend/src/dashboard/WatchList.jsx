@@ -16,7 +16,7 @@ export default function WatchList() {
     setError("");
     try {
       const { data } = await api.get("/dashboard/watchlist");
-      setList(data || []);
+      setList(Array.isArray(data) ? data : []);
     } catch (err) {
       setError(err.response?.data?.message || "Failed to load watchlist.");
     }

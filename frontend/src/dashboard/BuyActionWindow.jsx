@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useContext } from "react";
 import api from "../utils/api";
 import StockSearch from "../components/StockSearch";
 import useLivePrices from "../hooks/useLivePrices";
 import useMarketCatalogue from "../hooks/useMarketCatalogue";
+import GeneralContext from "../context/GeneralContext";
 
 function parseWholeQty(val) {
   if (typeof val === "number") return Number.isInteger(val) && val >= 1 ? val : null;
@@ -13,9 +14,22 @@ function parseWholeQty(val) {
   return Number.isSafeInteger(n) && n >= 1 ? n : null;
 }
 
+function generateClientIdempotencyKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `ord_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function isDefinitiveClientRejection(err) {
+  const status = err?.response?.status;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
 export default function BuyActionWindow({ stockName, initialProduct = "CNC", onClose }) {
   const { prices } = useLivePrices();
   const { instruments } = useMarketCatalogue();
+  const generalCtx = useContext(GeneralContext);
 
   const [form, setForm] = useState({
     name: stockName || "",
@@ -32,27 +46,33 @@ export default function BuyActionWindow({ stockName, initialProduct = "CNC", onC
   const [funds, setFunds] = useState(0);
   const [stockSelected, setStockSelected] = useState(Boolean(stockName));
 
+  const isMountedRef = useRef(true);
   const closeTimerRef = useRef(null);
-  const submitControllerRef = useRef(null);
+  const pendingSubmissionRef = useRef({ fingerprint: null, key: null });
 
   useEffect(() => {
+    isMountedRef.current = true;
     const controller = new AbortController();
     setFundsLoading(true);
     setFundsError("");
     api
       .get("/dashboard/funds", { signal: controller.signal })
-      .then(({ data }) => setFunds(data.funds ?? 0))
+      .then(({ data }) => {
+        if (isMountedRef.current) setFunds(data.funds ?? 0);
+      })
       .catch((err) => {
-        if (err.name !== "CanceledError" && err.code !== "ERR_CANCELED") {
+        if (err.name !== "CanceledError" && err.code !== "ERR_CANCELED" && isMountedRef.current) {
           setFundsError(err.response?.data?.message || "Could not load available funds.");
         }
       })
-      .finally(() => setFundsLoading(false));
+      .finally(() => {
+        if (isMountedRef.current) setFundsLoading(false);
+      });
 
     return () => {
+      isMountedRef.current = false;
       controller.abort();
       if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-      if (submitControllerRef.current) submitControllerRef.current.abort();
     };
   }, []);
 
@@ -90,7 +110,6 @@ export default function BuyActionWindow({ stockName, initialProduct = "CNC", onC
 
   const handleClose = (didTrade = false) => {
     if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-    if (submitControllerRef.current) submitControllerRef.current.abort();
     onClose(didTrade);
   };
 
@@ -124,29 +143,50 @@ export default function BuyActionWindow({ stockName, initialProduct = "CNC", onC
       payload.price = limitPrice;
     }
 
+    const fingerprint = JSON.stringify(payload);
+    if (pendingSubmissionRef.current.fingerprint !== fingerprint || !pendingSubmissionRef.current.key) {
+      pendingSubmissionRef.current = {
+        fingerprint,
+        key: generateClientIdempotencyKey(),
+      };
+    }
+    const idempotencyKey = pendingSubmissionRef.current.key;
+
     setLoading(true);
     setMsg(null);
-    const controller = new AbortController();
-    submitControllerRef.current = controller;
-    const idempotencyKey =
-      typeof crypto !== "undefined" && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `ord_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
 
     try {
+      // Do not abort POST on modal close: server transaction cannot be cancelled via browser abort
       const { data } = await api.post("/dashboard/orders", payload, {
-        signal: controller.signal,
         headers: { "X-Idempotency-Key": idempotencyKey },
       });
+      pendingSubmissionRef.current = { fingerprint: null, key: null };
+
+      if (!isMountedRef.current) {
+        generalCtx?.triggerRefresh?.();
+        return;
+      }
       setMsg({ type: "success", text: data.message });
       closeTimerRef.current = setTimeout(() => {
-        onClose(true);
+        if (isMountedRef.current) onClose(true);
       }, 1500);
     } catch (err) {
-      if (err.name === "CanceledError" || err.code === "ERR_CANCELED") return;
-      setMsg({ type: "error", text: err.response?.data?.message || "Order failed." });
+      if (isDefinitiveClientRejection(err)) {
+        pendingSubmissionRef.current = { fingerprint: null, key: null };
+      } else {
+        // Uncertain outcome (network/timeout/5xx): keep key for retry and reconcile account state
+        generalCtx?.triggerRefresh?.();
+      }
+      if (isMountedRef.current) {
+        setMsg({
+          type: "error",
+          text:
+            err.response?.data?.message ||
+            "Order request failed or timed out. If you retry, your idempotency key will prevent duplicate execution.",
+        });
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current) setLoading(false);
     }
   };
 

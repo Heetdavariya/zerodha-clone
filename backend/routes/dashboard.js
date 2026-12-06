@@ -76,7 +76,7 @@ router.get("/positions", verifyToken, async (req, res, next) => {
 // ── ORDERS ────────────────────────────────────────────────
 router.get("/orders", verifyToken, async (req, res, next) => {
   try {
-    const orders = await Order.find({ user: req.user._id }).sort({ createdAt: -1 });
+    const orders = await Order.find({ user: req.user._id }).sort({ createdAt: -1 }).limit(500);
     return res.json(orders);
   } catch (err) {
     return next(err);

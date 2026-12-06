@@ -93,6 +93,13 @@ describe("Environment, Auth & Authorization", () => {
     });
     expect(wrongPw.status).toBe(401);
 
+    // Incorrect current password on change-password returns 400 (does not mimic 401 expired session)
+    const badCurrPw = await request(app)
+      .put("/api/auth/change-password")
+      .set("Authorization", `Bearer ${initialToken}`)
+      .send({ currentPassword: "WrongPassword1", newPassword: "Password2" });
+    expect(badCurrPw.status).toBe(400);
+
     // Change password invalidates old token
     const pwRes = await request(app)
       .put("/api/auth/change-password")

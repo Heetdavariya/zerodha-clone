@@ -101,6 +101,10 @@ const ledgerEntrySchema = new mongoose.Schema(
       default: undefined,
       trim: true,
     },
+    idempotencyFingerprint: {
+      type: String,
+      default: null,
+    },
     description: {
       type: String,
       required: true,

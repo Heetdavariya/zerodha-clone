@@ -27,10 +27,18 @@ const holdingSchema = new mongoose.Schema(
       type: Number,
       default: 0,
       min: [0, "Reserved quantity cannot be negative"],
-      validate: {
-        validator: Number.isInteger,
-        message: "Reserved quantity must be an integer",
-      },
+      validate: [
+        {
+          validator: Number.isInteger,
+          message: "Reserved quantity must be an integer",
+        },
+        {
+          validator: function reservedWithinQty(v) {
+            return typeof this.qty !== "number" || v <= this.qty;
+          },
+          message: "Reserved quantity cannot exceed held quantity",
+        },
+      ],
     },
     costBasisPaise: {
       type: Number,

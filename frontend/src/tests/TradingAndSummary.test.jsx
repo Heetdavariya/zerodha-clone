@@ -4,7 +4,9 @@ import { MemoryRouter } from "react-router-dom";
 import api from "../utils/api";
 import GeneralContext from "../context/GeneralContext";
 import Summary from "../dashboard/Summary";
+import BuyActionWindow from "../dashboard/BuyActionWindow";
 import SellActionWindow from "../dashboard/SellActionWindow";
+import Funds from "../dashboard/Funds";
 import Markets from "../dashboard/Markets";
 import AIChatbot from "../dashboard/AIChatbot";
 
@@ -181,5 +183,76 @@ describe("Summary, SellActionWindow, Markets & AIChatbot", () => {
     await waitFor(() => {
       expect(screen.queryByText(/STALE_REPLY_SHOULD_NOT_SHOW/)).not.toBeInTheDocument();
     });
+  });
+
+  it("BuyActionWindow reuses the same X-Idempotency-Key across transient failure retries and rotates on payload change", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({ data: { funds: 50000 } });
+    const postSpy = vi
+      .spyOn(api, "post")
+      .mockRejectedValueOnce(new Error("Network Timeout"))
+      .mockResolvedValueOnce({ data: { message: "Bought 1 share of INFY" } });
+
+    render(
+      <MemoryRouter>
+        <GeneralContext.Provider value={ctxValue}>
+          <BuyActionWindow stockName="INFY" onClose={vi.fn()} />
+        </GeneralContext.Provider>
+      </MemoryRouter>
+    );
+
+    const buyBtn = await screen.findByRole("button", { name: /Buy INFY/i });
+    fireEvent.click(buyBtn);
+
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1));
+    const firstKey = postSpy.mock.calls[0][2]?.headers?.["X-Idempotency-Key"];
+    expect(firstKey).toBeTruthy();
+
+    // Retry same payload after transient error -> MUST reuse exact same key
+    fireEvent.click(screen.getByRole("button", { name: /Buy INFY/i }));
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
+    const retryKey = postSpy.mock.calls[1][2]?.headers?.["X-Idempotency-Key"];
+    expect(retryKey).toBe(firstKey);
+
+    // Changing quantity after completion must generate a fresh key on next order
+    postSpy.mockResolvedValueOnce({ data: { message: "Bought 2 shares of INFY" } });
+    fireEvent.change(screen.getByLabelText(/Quantity/i), { target: { value: "2" } });
+    fireEvent.click(screen.getByRole("button", { name: /Buy INFY/i }));
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(3));
+    const thirdKey = postSpy.mock.calls[2][2]?.headers?.["X-Idempotency-Key"];
+    expect(thirdKey).toBeTruthy();
+    expect(thirdKey).not.toBe(firstKey);
+  });
+
+  it("Funds reuses the same X-Idempotency-Key when retrying a deposit after a transient server error", async () => {
+    vi.spyOn(api, "get").mockImplementation((url) => {
+      if (url === "/dashboard/funds") return Promise.resolve({ data: { funds: 0, reservedFunds: 0, totalFunds: 0 } });
+      return Promise.resolve({ data: { entries: [] } });
+    });
+
+    const postSpy = vi
+      .spyOn(api, "post")
+      .mockRejectedValueOnce({ response: { status: 503, data: { message: "Temporary outage" } } })
+      .mockResolvedValueOnce({ data: { message: "₹5,000.00 added" } });
+
+    render(
+      <MemoryRouter>
+        <GeneralContext.Provider value={ctxValue}>
+          <Funds />
+        </GeneralContext.Provider>
+      </MemoryRouter>
+    );
+
+    const amountInput = await screen.findByLabelText(/Enter virtual amount/i);
+    fireEvent.change(amountInput, { target: { value: "5000" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add virtual funds/i }));
+
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1));
+    const key1 = postSpy.mock.calls[0][2]?.headers?.["X-Idempotency-Key"];
+
+    // Retry same deposit amount
+    fireEvent.click(screen.getByRole("button", { name: /Add virtual funds/i }));
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
+    const key2 = postSpy.mock.calls[1][2]?.headers?.["X-Idempotency-Key"];
+    expect(key2).toBe(key1);
   });
 });

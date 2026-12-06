@@ -9,10 +9,12 @@ const Holding = require("../models/Holding");
 const Position = require("../models/Position");
 const Watchlist = require("../models/Watchlist");
 const LedgerEntry = require("../models/LedgerEntry");
+const SystemLock = require("../models/SystemLock");
+const { cancelOpenOrdersForUser } = require("../services/orderService");
 const { runInTransaction } = require("../utils/dbTransaction");
 const { parseStrictRupeesToPaise, fromPaise, formatINR } = require("../utils/money");
 const {
-  isValidObjectId,
+  normalizeObjectId,
   escapeRegex,
   validateName,
   validateEmail,
@@ -35,7 +37,7 @@ function timingSafeEqualSecret(provided, expected) {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-// POST /api/admin/bootstrap — one-time initial admin creation (fails closed if ADMIN_SETUP_KEY missing or admin exists)
+// POST /api/admin/bootstrap — database-enforced atomic one-time initial admin creation
 router.post("/bootstrap", adminBootstrapLimiter, async (req, res, next) => {
   try {
     const configuredKey = process.env.ADMIN_SETUP_KEY ? String(process.env.ADMIN_SETUP_KEY).trim() : "";
@@ -50,13 +52,6 @@ router.post("/bootstrap", adminBootstrapLimiter, async (req, res, next) => {
       return res.status(403).json({ message: "Invalid setup key." });
     }
 
-    const existingAdmins = await User.countDocuments({ role: "admin" });
-    if (existingAdmins > 0) {
-      return res.status(403).json({
-        message: "Admin bootstrap has already been completed.",
-      });
-    }
-
     const errors = {};
     const nameRes = validateName(name);
     if (nameRes.error) errors.name = nameRes.error;
@@ -69,21 +64,66 @@ router.post("/bootstrap", adminBootstrapLimiter, async (req, res, next) => {
       return res.status(400).json({ message: Object.values(errors)[0], errors });
     }
 
-    const existingEmail = await User.findOne({ email: emailRes.value }).select("_id");
-    if (existingEmail) {
-      return res.status(409).json({ message: "Email already in use." });
-    }
-
     const hashedPassword = await bcrypt.hash(pwRes.value, 12);
-    const admin = await User.create({
-      name: nameRes.value,
-      email: emailRes.value,
-      password: hashedPassword,
-      role: "admin",
-      kycStatus: "verified",
-      isActive: true,
-      fundsPaise: 0,
-      reservedFundsPaise: 0,
+
+    const admin = await runInTransaction(async (session) => {
+      // Acquire unique DB singleton lock first so concurrent requests across any number of processes cannot both pass
+      try {
+        await SystemLock.create(
+          [
+            {
+              _id: "initial_admin_bootstrap",
+              completedAt: new Date(),
+            },
+          ],
+          { session }
+        );
+      } catch (lockErr) {
+        if (lockErr.code === 11000) {
+          const err = new Error("Admin bootstrap has already been completed.");
+          err.statusCode = 403;
+          throw err;
+        }
+        throw lockErr;
+      }
+
+      const existingAdmins = await User.countDocuments({ role: "admin" }).session(session);
+      if (existingAdmins > 0) {
+        const err = new Error("Admin bootstrap has already been completed.");
+        err.statusCode = 403;
+        throw err;
+      }
+
+      const existingEmail = await User.findOne({ email: emailRes.value }).select("_id").session(session);
+      if (existingEmail) {
+        const err = new Error("Email already in use.");
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const [created] = await User.create(
+        [
+          {
+            name: nameRes.value,
+            email: emailRes.value,
+            password: hashedPassword,
+            role: "admin",
+            kycStatus: "verified",
+            isActive: true,
+            fundsPaise: 0,
+            reservedFundsPaise: 0,
+          },
+        ],
+        { session }
+      );
+
+      await SystemLock.updateOne(
+        { _id: "initial_admin_bootstrap" },
+        { $set: { adminId: created._id } },
+        { session }
+      );
+
+      return created;
     });
 
     return res.status(201).json({
@@ -92,6 +132,9 @@ router.post("/bootstrap", adminBootstrapLimiter, async (req, res, next) => {
     });
   } catch (err) {
     if (err.code === 11000) {
+      if (String(err.message || "").includes("initial_admin_bootstrap")) {
+        return res.status(403).json({ message: "Admin bootstrap has already been completed." });
+      }
       return res.status(409).json({ message: "Email already in use." });
     }
     return next(err);
@@ -223,14 +266,15 @@ router.get("/users", verifyAdmin, async (req, res, next) => {
 // GET /api/admin/users/:id — single user detail with holdings, positions, paginated orders & recent ledger
 router.get("/users/:id", verifyAdmin, async (req, res, next) => {
   try {
-    if (!isValidObjectId(req.params.id)) {
+    const targetId = normalizeObjectId(req.params.id);
+    if (!targetId) {
       return res.status(400).json({ message: "Invalid user ID." });
     }
 
     const ordersPage = parsePositiveInt(req.query.ordersPage, 1, { min: 1, max: 1000 }) || 1;
     const ordersLimit = parsePositiveInt(req.query.ordersLimit, 20, { min: 1, max: 50 }) || 20;
 
-    const user = await User.findById(req.params.id);
+    const user = await User.findById(targetId);
     if (!user) return res.status(404).json({ message: "User not found." });
 
     const [ordersTotal, orders, holdings, positions, ledgerEntries] = await Promise.all([
@@ -259,12 +303,14 @@ router.get("/users/:id", verifyAdmin, async (req, res, next) => {
   }
 });
 
-// PUT /api/admin/users/:id — allowlisted user update with atomic ledger entry for fund changes
+// PUT /api/admin/users/:id — allowlisted user update with atomic ledger entry & pending order release on deactivation
 router.put("/users/:id", verifyAdmin, async (req, res, next) => {
   try {
-    if (!isValidObjectId(req.params.id)) {
+    const targetId = normalizeObjectId(req.params.id);
+    if (!targetId) {
       return res.status(400).json({ message: "Invalid user ID." });
     }
+    const selfId = normalizeObjectId(String(req.user._id));
 
     const { isActive, kycStatus, funds, name, phone } = req.body || {};
     const update = {};
@@ -274,7 +320,7 @@ router.put("/users/:id", verifyAdmin, async (req, res, next) => {
       if (typeof isActive !== "boolean") {
         return res.status(400).json({ message: "isActive must be a boolean." });
       }
-      if (!isActive && String(req.user._id) === req.params.id) {
+      if (!isActive && selfId === targetId) {
         return res.status(400).json({ message: "You cannot deactivate your own account." });
       }
       update.isActive = isActive;
@@ -310,8 +356,10 @@ router.put("/users/:id", verifyAdmin, async (req, res, next) => {
       targetFundsPaise = fundsRes.paise;
     }
 
+    let wasDeactivated = false;
+
     const updatedUser = await runInTransaction(async (session) => {
-      const existing = await User.findById(req.params.id).session(session);
+      const existing = await User.findById(targetId).session(session);
       if (!existing) {
         const err = new Error("User not found.");
         err.statusCode = 404;
@@ -319,6 +367,12 @@ router.put("/users/:id", verifyAdmin, async (req, res, next) => {
       }
 
       if (existing.role === "admin" && update.isActive === false) {
+        // Serialize concurrent admin roster changes to prevent last-admin write skew
+        await SystemLock.findOneAndUpdate(
+          { _id: "admin_roster_lock" },
+          { $inc: { seq: 1 } },
+          { upsert: true, new: true, session }
+        );
         const activeAdminCount = await User.countDocuments({
           role: "admin",
           isActive: true,
@@ -333,12 +387,29 @@ router.put("/users/:id", verifyAdmin, async (req, res, next) => {
       if (update.isActive !== undefined) {
         if (existing.isActive && !update.isActive) {
           existing.tokenVersion = (existing.tokenVersion ?? 0) + 1;
+          wasDeactivated = true;
         }
         existing.isActive = update.isActive;
       }
       if (update.kycStatus !== undefined) existing.kycStatus = update.kycStatus;
       if (update.name !== undefined) existing.name = update.name;
       if (update.phone !== undefined) existing.phone = update.phone;
+
+      // Cancel pending OPEN orders and release reservations first when deactivating
+      if (wasDeactivated) {
+        await existing.save({ session });
+        await cancelOpenOrdersForUser(
+          existing._id,
+          session,
+          "Cancelled because account was deactivated."
+        );
+        const refreshed = await User.findById(existing._id).session(session);
+        if (refreshed) {
+          existing.fundsPaise = refreshed.fundsPaise;
+          existing.reservedFundsPaise = refreshed.reservedFundsPaise;
+          existing.funds = refreshed.funds;
+        }
+      }
 
       if (targetFundsPaise !== null && targetFundsPaise !== existing.fundsPaise) {
         const oldFundsPaise = existing.fundsPaise;
@@ -370,7 +441,7 @@ router.put("/users/:id", verifyAdmin, async (req, res, next) => {
 
     if (update.isActive === false) {
       const disconnect = req.app.get("disconnectUserSockets");
-      if (typeof disconnect === "function") disconnect(req.params.id);
+      if (typeof disconnect === "function") disconnect(targetId);
     }
 
     return res.json({ message: "User updated.", user: updatedUser.toSafeObject() });
@@ -379,18 +450,20 @@ router.put("/users/:id", verifyAdmin, async (req, res, next) => {
   }
 });
 
-// DELETE /api/admin/users/:id — atomically delete user and all owned records
+// DELETE /api/admin/users/:id — atomically delete user and all owned records using sequential session ops
 router.delete("/users/:id", verifyAdmin, async (req, res, next) => {
   try {
-    if (!isValidObjectId(req.params.id)) {
+    const targetId = normalizeObjectId(req.params.id);
+    if (!targetId) {
       return res.status(400).json({ message: "Invalid user ID." });
     }
-    if (String(req.user._id) === req.params.id) {
+    const selfId = normalizeObjectId(String(req.user._id));
+    if (selfId === targetId) {
       return res.status(400).json({ message: "You cannot delete your own account." });
     }
 
     await runInTransaction(async (session) => {
-      const target = await User.findById(req.params.id).session(session);
+      const target = await User.findById(targetId).session(session);
       if (!target) {
         const err = new Error("User not found.");
         err.statusCode = 404;
@@ -398,26 +471,31 @@ router.delete("/users/:id", verifyAdmin, async (req, res, next) => {
       }
 
       if (target.role === "admin") {
-        const adminCount = await User.countDocuments({ role: "admin" }).session(session);
+        // Serialize concurrent admin deletions/deactivations
+        await SystemLock.findOneAndUpdate(
+          { _id: "admin_roster_lock" },
+          { $inc: { seq: 1 } },
+          { upsert: true, new: true, session }
+        );
+        const adminCount = await User.countDocuments({ role: "admin", isActive: true }).session(session);
         if (adminCount <= 1) {
-          const err = new Error("Cannot delete the last admin account.");
+          const err = new Error("Cannot delete the last active admin account.");
           err.statusCode = 400;
           throw err;
         }
       }
 
-      await Promise.all([
-        User.deleteOne({ _id: target._id }).session(session),
-        Order.deleteMany({ user: target._id }).session(session),
-        Holding.deleteMany({ user: target._id }).session(session),
-        Position.deleteMany({ user: target._id }).session(session),
-        Watchlist.deleteMany({ user: target._id }).session(session),
-        LedgerEntry.deleteMany({ user: target._id }).session(session),
-      ]);
+      // Execute sequentially inside the MongoDB transaction session (never Promise.all on one session)
+      await Order.deleteMany({ user: target._id }).session(session);
+      await Holding.deleteMany({ user: target._id }).session(session);
+      await Position.deleteMany({ user: target._id }).session(session);
+      await Watchlist.deleteMany({ user: target._id }).session(session);
+      await LedgerEntry.deleteMany({ user: target._id }).session(session);
+      await User.deleteOne({ _id: target._id }).session(session);
     });
 
     const disconnect = req.app.get("disconnectUserSockets");
-    if (typeof disconnect === "function") disconnect(req.params.id);
+    if (typeof disconnect === "function") disconnect(targetId);
 
     return res.json({ message: "User and all associated data deleted." });
   } catch (err) {

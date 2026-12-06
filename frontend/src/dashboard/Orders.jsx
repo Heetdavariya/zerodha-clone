@@ -17,7 +17,7 @@ export default function Orders() {
     setError("");
     api
       .get("/dashboard/orders")
-      .then(({ data }) => setOrders(data || []))
+      .then(({ data }) => setOrders(Array.isArray(data) ? data : []))
       .catch((err) => setError(err.response?.data?.message || "Failed to load orders."))
       .finally(() => setLoading(false));
   }, []);

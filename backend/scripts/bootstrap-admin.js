@@ -9,6 +9,7 @@ require("dotenv").config();
 const mongoose = require("mongoose");
 const bcrypt = require("bcryptjs");
 const User = require("../models/User");
+const SystemLock = require("../models/SystemLock");
 const { validateEmail, validateName, validatePassword } = require("../utils/validation");
 
 async function main() {
@@ -49,6 +50,11 @@ async function main() {
       fundsPaise: 0,
       reservedFundsPaise: 0,
     });
+    await SystemLock.updateOne(
+      { _id: "initial_admin_bootstrap" },
+      { $setOnInsert: { adminId: admin._id, completedAt: new Date() } },
+      { upsert: true }
+    );
     console.log(`Created new admin account: ${admin.email}`);
   }
 

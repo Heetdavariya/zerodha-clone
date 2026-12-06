@@ -209,7 +209,7 @@ router.put("/change-password", verifyToken, passwordChangeLimiter, async (req, r
 
     const match = await bcrypt.compare(currentPassword, user.password);
     if (!match) {
-      return res.status(401).json({
+      return res.status(400).json({
         message: "Current password is incorrect.",
         errors: { currentPassword: "Current password is incorrect." },
       });

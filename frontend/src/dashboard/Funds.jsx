@@ -1,7 +1,19 @@
-import { useEffect, useState, useCallback, useContext } from "react";
+import { useEffect, useState, useCallback, useContext, useRef } from "react";
 import api from "../utils/api";
 import GeneralContext from "../context/GeneralContext";
 import { LoadingState, ErrorState } from "../components/StateFeedback";
+
+function generateDepositKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `dep_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function isDefinitiveClientRejection(err) {
+  const status = err?.response?.status;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
 
 export default function Funds() {
   const { refreshCount, triggerRefresh } = useContext(GeneralContext);
@@ -12,6 +24,7 @@ export default function Funds() {
   const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
   const [msg, setMsg] = useState(null);
+  const pendingDepositRef = useRef({ fingerprint: null, key: null });
 
   const load = useCallback(() => {
     setLoading(true);
@@ -43,10 +56,11 @@ export default function Funds() {
     }
     setAdding(true);
     setMsg(null);
-    const idempotencyKey =
-      typeof crypto !== "undefined" && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `dep_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+    const fingerprint = String(amt);
+    if (pendingDepositRef.current.fingerprint !== fingerprint || !pendingDepositRef.current.key) {
+      pendingDepositRef.current = { fingerprint, key: generateDepositKey() };
+    }
+    const idempotencyKey = pendingDepositRef.current.key;
 
     try {
       const { data } = await api.post(
@@ -54,10 +68,16 @@ export default function Funds() {
         { amount: amt },
         { headers: { "X-Idempotency-Key": idempotencyKey } }
       );
+      pendingDepositRef.current = { fingerprint: null, key: null };
       setAmount("");
       setMsg({ type: "success", text: data.message });
       triggerRefresh();
     } catch (err) {
+      if (isDefinitiveClientRejection(err)) {
+        pendingDepositRef.current = { fingerprint: null, key: null };
+      } else {
+        triggerRefresh();
+      }
       setMsg({ type: "error", text: err.response?.data?.message || "Failed to add virtual funds." });
     } finally {
       setAdding(false);

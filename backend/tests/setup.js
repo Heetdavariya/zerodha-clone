@@ -5,6 +5,7 @@ const Holding = require("../models/Holding");
 const Position = require("../models/Position");
 const Watchlist = require("../models/Watchlist");
 const LedgerEntry = require("../models/LedgerEntry");
+const SystemLock = require("../models/SystemLock");
 const { syncInstruments } = require("../models/Instrument");
 const { marketEngine } = require("../services/marketEngine");
 const { createApp } = require("../app");
@@ -37,6 +38,7 @@ async function resetTestState() {
     Position.deleteMany({}),
     Watchlist.deleteMany({}),
     LedgerEntry.deleteMany({}),
+    SystemLock.deleteMany({}),
   ]);
   marketEngine.stop();
   marketEngine.reset(20260412);

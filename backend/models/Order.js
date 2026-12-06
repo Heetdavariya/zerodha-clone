@@ -100,6 +100,14 @@ const orderSchema = new mongoose.Schema(
       default: undefined,
       trim: true,
     },
+    idempotencyFingerprint: {
+      type: String,
+      default: null,
+    },
+    createdAtSeq: {
+      type: Number,
+      default: null,
+    },
     rejectionReason: {
       type: String,
       default: "",
