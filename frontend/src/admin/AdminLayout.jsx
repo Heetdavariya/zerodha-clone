@@ -8,11 +8,15 @@ export default function AdminLayout() {
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  useEffect(() => { setSidebarOpen(false); }, [location.pathname]);
+  useEffect(() => {
+    setSidebarOpen(false);
+  }, [location.pathname]);
 
   useEffect(() => {
     document.body.style.overflow = sidebarOpen ? "hidden" : "";
-    return () => { document.body.style.overflow = ""; };
+    return () => {
+      document.body.style.overflow = "";
+    };
   }, [sidebarOpen]);
 
   const navItems = [
@@ -21,42 +25,84 @@ export default function AdminLayout() {
     { to: "/admin/orders", icon: "fa-shopping-cart", label: "All Orders" },
   ];
 
-  const initials = user?.name?.split(" ").map((n) => n[0]).join("").toUpperCase().slice(0, 2);
+  const initials =
+    user?.name
+      ?.split(" ")
+      .filter(Boolean)
+      .map((n) => n[0])
+      .join("")
+      .toUpperCase()
+      .slice(0, 2) || "AD";
+
+  const handleLogout = async () => {
+    await logout();
+    navigate("/");
+  };
 
   return (
     <div className="admin-layout">
-      {/* Overlay */}
       <div
         className={`sidebar-overlay${sidebarOpen ? " open" : ""}`}
         onClick={() => setSidebarOpen(false)}
       />
 
-      {/* Sidebar */}
-      <aside className={`admin-sidebar${sidebarOpen ? " open" : ""}`}>
+      <aside className={`admin-sidebar${sidebarOpen ? " open" : ""}`} aria-label="Admin navigation">
         <div className="admin-sidebar-header">
           <div>
-            <div className="admin-sidebar-logo">Zerodha <span>Admin</span></div>
-            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.4)", marginTop: 4 }}>Management Console</div>
+            <div className="admin-sidebar-logo">
+              PaperKite <span>Admin</span>
+            </div>
+            <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)", marginTop: 4 }}>
+              Simulator Console
+            </div>
           </div>
-          <button className="admin-sidebar-close" onClick={() => setSidebarOpen(false)}>
+          <button
+            type="button"
+            aria-label="Close admin sidebar"
+            className="admin-sidebar-close"
+            onClick={() => setSidebarOpen(false)}
+          >
             <i className="fa fa-times" />
           </button>
         </div>
         <nav className="admin-nav">
           <div className="nav-section">Main</div>
           {navItems.map((item) => (
-            <NavLink key={item.to} to={item.to} end={item.end} className={({ isActive }) => isActive ? "active" : ""}>
-              <i className={`fa ${item.icon}`} />{item.label}
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.end}
+              className={({ isActive }) => (isActive ? "active" : "")}
+            >
+              <i className={`fa ${item.icon}`} aria-hidden="true" />
+              {item.label}
             </NavLink>
           ))}
-          <div className="nav-section" style={{ marginTop: 8 }}>Account</div>
+          <div className="nav-section" style={{ marginTop: 8 }}>
+            Account
+          </div>
           <NavLink to="/dashboard">
-            <i className="fa fa-arrow-left" />Back to Kite
+            <i className="fa fa-arrow-left" aria-hidden="true" />
+            Back to Simulator
           </NavLink>
         </nav>
         <div style={{ padding: "16px 20px", borderTop: "1px solid rgba(255,255,255,0.1)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
-            <div style={{ width: 34, height: 34, background: "var(--zerodha-blue)", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 700, color: "#fff", flexShrink: 0 }}>
+            <div
+              style={{
+                width: 34,
+                height: 34,
+                background: "var(--zerodha-blue)",
+                borderRadius: "50%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontSize: 13,
+                fontWeight: 700,
+                color: "#fff",
+                flexShrink: 0,
+              }}
+            >
               {initials}
             </div>
             <div>
@@ -65,20 +111,37 @@ export default function AdminLayout() {
             </div>
           </div>
           <button
-            onClick={() => { logout(); navigate("/"); }}
-            style={{ width: "100%", padding: "8px", background: "rgba(231,76,60,0.15)", color: "#fc8181", border: "1px solid rgba(231,76,60,0.3)", borderRadius: "var(--radius-sm)", fontSize: 13, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 7 }}
+            type="button"
+            onClick={handleLogout}
+            style={{
+              width: "100%",
+              padding: "8px",
+              background: "rgba(231,76,60,0.15)",
+              color: "#fc8181",
+              border: "1px solid rgba(231,76,60,0.3)",
+              borderRadius: "var(--radius-sm)",
+              fontSize: 13,
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 7,
+            }}
           >
-            <i className="fa fa-sign-out-alt" /> Logout
+            <i className="fa fa-sign-out-alt" aria-hidden="true" /> Logout
           </button>
         </div>
       </aside>
 
-      {/* Main */}
       <main className="admin-main">
-        {/* Admin topbar with hamburger */}
         <div className="admin-topbar">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <button className="admin-menu-btn" onClick={() => setSidebarOpen(true)}>
+            <button
+              type="button"
+              aria-label="Open admin sidebar"
+              className="admin-menu-btn"
+              onClick={() => setSidebarOpen(true)}
+            >
               <i className="fa fa-bars" />
             </button>
             <h1>Admin Panel</h1>

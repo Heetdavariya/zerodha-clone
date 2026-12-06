@@ -1,40 +1,85 @@
-import { createContext, useContext, useState, useEffect } from "react";
-import api from "../utils/api";
+import { createContext, useContext, useState, useEffect, useCallback } from "react";
+import api, { setUnauthorizedHandler } from "../utils/api";
+import { disconnectLiveSocket } from "../hooks/useLivePrices";
 
 const AuthContext = createContext(null);
 
 export const AuthProvider = ({ children }) => {
-  const [user, setUser] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("user")); } catch { return null; }
-  });
+  const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    const token = localStorage.getItem("token");
-    if (token) {
-      api.get("/auth/me")
-        .then((r) => { setUser(r.data.user); localStorage.setItem("user", JSON.stringify(r.data.user)); })
-        .catch(() => { localStorage.removeItem("token"); localStorage.removeItem("user"); setUser(null); })
-        .finally(() => setLoading(false));
-    } else {
-      setLoading(false);
-    }
+  const clearSession = useCallback(() => {
+    localStorage.removeItem("token");
+    localStorage.removeItem("user");
+    disconnectLiveSocket();
+    setUser(null);
   }, []);
 
-  const login = (token, userData) => {
+  useEffect(() => {
+    setUnauthorizedHandler(clearSession);
+    return () => setUnauthorizedHandler(null);
+  }, [clearSession]);
+
+  const refreshUser = useCallback(async () => {
+    const token = localStorage.getItem("token");
+    if (!token) {
+      clearSession();
+      setLoading(false);
+      return null;
+    }
+    try {
+      const { data } = await api.get("/auth/me");
+      localStorage.setItem("user", JSON.stringify(data.user));
+      setUser(data.user);
+      return data.user;
+    } catch {
+      clearSession();
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [clearSession]);
+
+  useEffect(() => {
+    refreshUser();
+  }, [refreshUser]);
+
+  const login = useCallback((token, userData) => {
     localStorage.setItem("token", token);
     localStorage.setItem("user", JSON.stringify(userData));
     setUser(userData);
-  };
+    setLoading(false);
+  }, []);
 
-  const logout = () => {
-    localStorage.removeItem("token");
-    localStorage.removeItem("user");
-    setUser(null);
-  };
+  const updateUser = useCallback((userData) => {
+    localStorage.setItem("user", JSON.stringify(userData));
+    setUser(userData);
+  }, []);
+
+  const logout = useCallback(async () => {
+    const token = localStorage.getItem("token");
+    if (token) {
+      try {
+        await api.post("/auth/logout");
+      } catch {
+        // Ignore network errors on logout; local session is still cleared
+      }
+    }
+    clearSession();
+  }, [clearSession]);
 
   return (
-    <AuthContext.Provider value={{ user, login, logout, loading, isAdmin: user?.role === "admin" }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        login,
+        logout,
+        updateUser,
+        refreshUser,
+        loading,
+        isAdmin: user?.role === "admin",
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

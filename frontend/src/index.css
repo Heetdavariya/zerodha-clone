@@ -281,7 +281,11 @@ img { max-width: 100%; }
 .watchlist-item .stock-price { font-size: 13px; font-weight: 500; }
 .watchlist-item .stock-change { font-size: 11px; margin-top: 2px; }
 .watchlist-actions { display: none; gap: 4px; }
-.watchlist-item:hover .watchlist-actions { display: flex; }
+.watchlist-item:hover .watchlist-actions,
+.watchlist-item:focus-within .watchlist-actions { display: flex; }
+@media (hover: none) {
+  .watchlist-actions { display: flex; }
+}
 .wl-btn { padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; border: none; }
 .wl-buy { background: #e8f5e9; color: #2e7d32; }
 .wl-sell { background: #fff5f5; color: #c62828; }

@@ -1,89 +1,177 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import api from "../utils/api";
+import { ErrorState } from "../components/StateFeedback";
+
+function getPageNumbers(currentPage, totalPages) {
+  const maxVisible = 5;
+  if (totalPages <= maxVisible) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  let start = Math.max(1, currentPage - 2);
+  let end = Math.min(totalPages, start + maxVisible - 1);
+  if (end - start + 1 < maxVisible) {
+    start = Math.max(1, end - maxVisible + 1);
+  }
+  return Array.from({ length: end - start + 1 }, (_, i) => start + i);
+}
 
 export default function AdminUsers() {
   const [users, setUsers] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [pages, setPages] = useState(1);
-  const [search, setSearch] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [kycFilter, setKycFilter] = useState("");
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [actionLoading, setActionLoading] = useState(null);
+  const abortRef = useRef(null);
   const navigate = useNavigate();
 
+  // Single debounced search effect: updates debouncedSearch & resets page once
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setPage(1);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
   const load = useCallback(async () => {
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
+    setError("");
     try {
-      const params = new URLSearchParams({ page, limit: 10 });
-      if (search) params.set("search", search);
+      const params = new URLSearchParams({ page: String(page), limit: "10" });
+      if (debouncedSearch) params.set("search", debouncedSearch);
       if (statusFilter) params.set("status", statusFilter);
       if (kycFilter) params.set("kyc", kycFilter);
-      const { data } = await api.get(`/admin/users?${params}`);
-      setUsers(data.users); setTotal(data.total); setPages(data.pages);
-    } catch {}
-    setLoading(false);
-  }, [page, search, statusFilter, kycFilter]);
+      const { data } = await api.get(`/admin/users?${params}`, { signal: controller.signal });
+      setUsers(data.users || []);
+      setTotal(data.total || 0);
+      setPages(data.pages || 1);
+    } catch (err) {
+      if (err.name === "CanceledError" || err.code === "ERR_CANCELED") return;
+      setError(err.response?.data?.message || "Failed to load users.");
+    } finally {
+      setLoading(false);
+    }
+  }, [page, debouncedSearch, statusFilter, kycFilter]);
 
-  useEffect(() => { load(); }, [load]);
-
-  // Debounce search
   useEffect(() => {
-    const t = setTimeout(() => { setPage(1); load(); }, 400);
-    return () => clearTimeout(t);
-  }, [search]);
+    load();
+    return () => {
+      if (abortRef.current) abortRef.current.abort();
+    };
+  }, [load]);
 
   const toggleActive = async (id, current) => {
     setActionLoading(id);
+    setActionError("");
     try {
       await api.put(`/admin/users/${id}`, { isActive: !current });
-      load();
-    } finally { setActionLoading(null); }
+      await load();
+    } catch (err) {
+      setActionError(err.response?.data?.message || "Failed to update user status.");
+    } finally {
+      setActionLoading(null);
+    }
   };
 
   const updateKyc = async (id, kycStatus) => {
     setActionLoading(id + kycStatus);
+    setActionError("");
     try {
       await api.put(`/admin/users/${id}`, { kycStatus });
-      load();
-    } finally { setActionLoading(null); }
+      await load();
+    } catch (err) {
+      setActionError(err.response?.data?.message || "Failed to update verification status.");
+    } finally {
+      setActionLoading(null);
+    }
   };
 
   const deleteUser = async (id, name) => {
-    if (!window.confirm(`Delete user "${name}" and all their data? This cannot be undone.`)) return;
+    if (!window.confirm(`Delete trader "${name}" and all their orders, holdings, positions, watchlist, and ledger? This cannot be undone.`)) {
+      return;
+    }
     setActionLoading("del" + id);
-    try { await api.delete(`/admin/users/${id}`); load(); }
-    finally { setActionLoading(null); }
+    setActionError("");
+    try {
+      await api.delete(`/admin/users/${id}`);
+      await load();
+    } catch (err) {
+      setActionError(err.response?.data?.message || "Failed to delete user.");
+    } finally {
+      setActionLoading(null);
+    }
   };
 
-  return (
-    <div>
-      <div className="admin-topbar">
-        <h1>Users</h1>
-        <span style={{ fontSize: 13, color: "var(--text-muted)" }}>{total} total users</span>
-      </div>
-      <div className="admin-content">
-        {/* Filters */}
-        <div className="filters-row">
-          <div className="search-input-wrap">
-            <i className="fa fa-search" />
-            <input className="search-input" placeholder="Search by name or email…" value={search} onChange={(e) => setSearch(e.target.value)} />
-          </div>
-          <select className="filter-select" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}>
-            <option value="">All status</option>
-            <option value="active">Active</option>
-            <option value="inactive">Inactive</option>
-          </select>
-          <select className="filter-select" value={kycFilter} onChange={(e) => { setKycFilter(e.target.value); setPage(1); }}>
-            <option value="">All KYC</option>
-            <option value="pending">Pending</option>
-            <option value="verified">Verified</option>
-            <option value="rejected">Rejected</option>
-          </select>
-        </div>
+  const visiblePages = getPageNumbers(page, pages);
 
+  return (
+    <div className="admin-content">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+        <h2 style={{ fontSize: 20, fontWeight: 700, margin: 0 }}>Traders</h2>
+        <span style={{ fontSize: 13, color: "var(--text-muted)" }}>{total} total traders</span>
+      </div>
+
+      <div className="filters-row">
+        <div className="search-input-wrap">
+          <i className="fa fa-search" />
+          <input
+            aria-label="Search traders by name or email"
+            className="search-input"
+            placeholder="Search by name or email…"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+          />
+        </div>
+        <select
+          aria-label="Filter by active status"
+          className="filter-select"
+          value={statusFilter}
+          onChange={(e) => {
+            setStatusFilter(e.target.value);
+            setPage(1);
+          }}
+        >
+          <option value="">All status</option>
+          <option value="active">Active</option>
+          <option value="inactive">Inactive</option>
+        </select>
+        <select
+          aria-label="Filter by verification status"
+          className="filter-select"
+          value={kycFilter}
+          onChange={(e) => {
+            setKycFilter(e.target.value);
+            setPage(1);
+          }}
+        >
+          <option value="">All verification</option>
+          <option value="pending">Pending</option>
+          <option value="verified">Verified</option>
+          <option value="rejected">Rejected</option>
+        </select>
+      </div>
+
+      {actionError && (
+        <div className="alert alert-error" style={{ marginBottom: 14 }}>
+          <i className="fa fa-exclamation-circle" /> {actionError}
+        </div>
+      )}
+
+      {error ? (
+        <ErrorState message={error} onRetry={load} />
+      ) : (
         <div className="card">
           <div className="table-wrap">
             <table>
@@ -92,8 +180,8 @@ export default function AdminUsers() {
                   <th>Name</th>
                   <th>Email</th>
                   <th>Phone</th>
-                  <th>Funds</th>
-                  <th>KYC</th>
+                  <th>Virtual Funds</th>
+                  <th>Verification</th>
                   <th>Status</th>
                   <th>Registered</th>
                   <th>Actions</th>
@@ -101,77 +189,119 @@ export default function AdminUsers() {
               </thead>
               <tbody>
                 {loading ? (
-                  <tr><td colSpan="8" style={{ textAlign: "center", padding: 40, color: "var(--text-muted)" }}><div className="spinner" style={{ margin: "0 auto" }} /></td></tr>
-                ) : users.length === 0 ? (
-                  <tr><td colSpan="8" style={{ textAlign: "center", padding: 40, color: "var(--text-muted)" }}>No users found</td></tr>
-                ) : users.map((u) => (
-                  <tr key={u._id}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{u.name}</div>
-                    </td>
-                    <td style={{ fontSize: 13 }}>{u.email}</td>
-                    <td style={{ fontSize: 13, color: "var(--text-muted)" }}>{u.phone || "—"}</td>
-                    <td style={{ fontWeight: 600, color: "var(--zerodha-blue)" }}>
-                      ₹{(u.funds || 0).toLocaleString("en-IN", { minimumFractionDigits: 0 })}
-                    </td>
-                    <td>
-                      <select
-                        className="filter-select"
-                        style={{ padding: "4px 8px", fontSize: 12 }}
-                        value={u.kycStatus}
-                        onChange={(e) => updateKyc(u._id, e.target.value)}
-                        disabled={!!actionLoading}
-                      >
-                        <option value="pending">Pending</option>
-                        <option value="verified">Verified</option>
-                        <option value="rejected">Rejected</option>
-                      </select>
-                    </td>
-                    <td>
-                      <label className="toggle" title={u.isActive ? "Click to deactivate" : "Click to activate"}>
-                        <input type="checkbox" checked={u.isActive} onChange={() => toggleActive(u._id, u.isActive)} disabled={actionLoading === u._id} />
-                        <span className="toggle-slider" />
-                      </label>
-                    </td>
-                    <td style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                      {new Date(u.createdAt).toLocaleDateString("en-IN")}
-                    </td>
-                    <td>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button className="btn btn-sm btn-outline" onClick={() => navigate(`/admin/users/${u._id}`)}>
-                          <i className="fa fa-eye" />
-                        </button>
-                        <button
-                          className="btn btn-sm btn-danger"
-                          onClick={() => deleteUser(u._id, u.name)}
-                          disabled={actionLoading === "del" + u._id}
-                        >
-                          <i className="fa fa-trash" />
-                        </button>
-                      </div>
+                  <tr>
+                    <td colSpan="8" style={{ textAlign: "center", padding: 40 }}>
+                      <div className="spinner" style={{ margin: "0 auto" }} />
                     </td>
                   </tr>
-                ))}
+                ) : users.length === 0 ? (
+                  <tr>
+                    <td colSpan="8" style={{ textAlign: "center", padding: 40, color: "var(--text-muted)" }}>
+                      No traders match the selected filters
+                    </td>
+                  </tr>
+                ) : (
+                  users.map((u) => (
+                    <tr key={u._id}>
+                      <td style={{ fontWeight: 600 }}>{u.name}</td>
+                      <td style={{ fontSize: 13 }}>{u.email}</td>
+                      <td style={{ fontSize: 13, color: "var(--text-muted)" }}>{u.phone || "—"}</td>
+                      <td style={{ fontWeight: 600, color: "var(--zerodha-blue)" }}>
+                        ₹{(u.funds || 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                      </td>
+                      <td>
+                        <select
+                          aria-label={`Verification status for ${u.name}`}
+                          className="filter-select"
+                          style={{ padding: "4px 8px", fontSize: 12 }}
+                          value={u.kycStatus}
+                          onChange={(e) => updateKyc(u._id, e.target.value)}
+                          disabled={Boolean(actionLoading)}
+                        >
+                          <option value="pending">Pending</option>
+                          <option value="verified">Verified</option>
+                          <option value="rejected">Rejected</option>
+                        </select>
+                      </td>
+                      <td>
+                        <label className="toggle" title={u.isActive ? "Click to deactivate" : "Click to activate"}>
+                          <input
+                            type="checkbox"
+                            aria-label={`Toggle active status for ${u.name}`}
+                            checked={u.isActive}
+                            onChange={() => toggleActive(u._id, u.isActive)}
+                            disabled={actionLoading === u._id}
+                          />
+                          <span className="toggle-slider" />
+                        </label>
+                      </td>
+                      <td style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        {new Date(u.createdAt).toLocaleDateString("en-IN")}
+                      </td>
+                      <td>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-outline"
+                            aria-label={`View ${u.name}`}
+                            onClick={() => navigate(`/admin/users/${u._id}`)}
+                          >
+                            <i className="fa fa-eye" />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            aria-label={`Delete ${u.name}`}
+                            onClick={() => deleteUser(u._id, u.name)}
+                            disabled={actionLoading === "del" + u._id}
+                          >
+                            <i className="fa fa-trash" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
-          {/* Pagination */}
           <div className="pagination">
-            <span>Showing {users.length} of {total} users</span>
+            <span>
+              Page {page} of {pages} ({total} traders)
+            </span>
             <div className="page-btns">
-              <button className="page-btn" disabled={page === 1} onClick={() => setPage((p) => p - 1)}>
+              <button
+                type="button"
+                className="page-btn"
+                aria-label="Previous page"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
                 <i className="fa fa-chevron-left" />
               </button>
-              {Array.from({ length: Math.min(pages, 5) }, (_, i) => i + 1).map((n) => (
-                <button key={n} className={`page-btn${page === n ? " active" : ""}`} onClick={() => setPage(n)}>{n}</button>
+              {visiblePages.map((n) => (
+                <button
+                  type="button"
+                  key={n}
+                  className={`page-btn${page === n ? " active" : ""}`}
+                  onClick={() => setPage(n)}
+                >
+                  {n}
+                </button>
               ))}
-              <button className="page-btn" disabled={page === pages} onClick={() => setPage((p) => p + 1)}>
+              <button
+                type="button"
+                className="page-btn"
+                aria-label="Next page"
+                disabled={page >= pages}
+                onClick={() => setPage((p) => Math.min(pages, p + 1))}
+              >
                 <i className="fa fa-chevron-right" />
               </button>
             </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

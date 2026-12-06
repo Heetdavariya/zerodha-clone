@@ -1,67 +1,127 @@
-// frontend/src/dashboard/Funds.jsx
-import { useEffect, useState } from "react";
+import { useEffect, useState, useCallback, useContext } from "react";
 import api from "../utils/api";
+import GeneralContext from "../context/GeneralContext";
+import { LoadingState, ErrorState } from "../components/StateFeedback";
 
 export default function Funds() {
-  const [funds, setFunds] = useState(0);
+  const { refreshCount, triggerRefresh } = useContext(GeneralContext);
+  const [fundsData, setFundsData] = useState({ funds: 0, reservedFunds: 0, totalFunds: 0 });
+  const [ledger, setLedger] = useState([]);
   const [amount, setAmount] = useState("");
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
   const [msg, setMsg] = useState(null);
 
-  const load = () => api.get("/dashboard/funds").then(({ data }) => setFunds(data.funds)).finally(() => setLoading(false));
-  useEffect(() => { load(); }, []);
+  const load = useCallback(() => {
+    setLoading(true);
+    setError("");
+    Promise.all([api.get("/dashboard/funds"), api.get("/dashboard/ledger?limit=20")])
+      .then(([fRes, lRes]) => {
+        setFundsData({
+          funds: fRes.data.funds ?? 0,
+          reservedFunds: fRes.data.reservedFunds ?? 0,
+          totalFunds: fRes.data.totalFunds ?? fRes.data.funds ?? 0,
+        });
+        setLedger(lRes.data.entries || []);
+      })
+      .catch((err) => setError(err.response?.data?.message || "Failed to load virtual funds."))
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load, refreshCount]);
 
   const addFunds = async (e) => {
     e.preventDefault();
-    const amt = parseFloat(amount);
-    if (!amt || amt <= 0) return;
-    setAdding(true); setMsg(null);
+    if (adding) return;
+    const amt = Number(amount);
+    if (!Number.isFinite(amt) || amt < 1) {
+      setMsg({ type: "error", text: "Enter a valid virtual deposit amount (minimum ₹1)." });
+      return;
+    }
+    setAdding(true);
+    setMsg(null);
+    const idempotencyKey =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `dep_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+
     try {
-      const { data } = await api.post("/dashboard/funds/add", { amount: amt });
-      setFunds(data.funds);
+      const { data } = await api.post(
+        "/dashboard/funds/add",
+        { amount: amt },
+        { headers: { "X-Idempotency-Key": idempotencyKey } }
+      );
       setAmount("");
       setMsg({ type: "success", text: data.message });
+      triggerRefresh();
     } catch (err) {
-      setMsg({ type: "error", text: err.response?.data?.message || "Failed to add funds." });
-    } finally { setAdding(false); }
+      setMsg({ type: "error", text: err.response?.data?.message || "Failed to add virtual funds." });
+    } finally {
+      setAdding(false);
+    }
   };
 
   const presets = [1000, 5000, 10000, 25000, 50000];
 
-  if (loading) return <div className="page-loader" style={{ minHeight: 300 }}><div className="spinner" /></div>;
+  if (loading) return <LoadingState message="Loading virtual funds..." />;
+  if (error) return <ErrorState message={error} onRetry={load} />;
 
   return (
     <div>
-      <h2 style={{ fontSize: "clamp(16px, 4vw, 22px)", fontWeight: 700, marginBottom: 20 }}>Funds</h2>
+      <h2 style={{ fontSize: "clamp(16px, 4vw, 22px)", fontWeight: 700, marginBottom: 20 }}>
+        Virtual Funds &amp; Ledger
+      </h2>
 
-      {/* Use className funds-grid — responsive via CSS */}
       <div className="funds-grid">
-
-        {/* Balance card */}
         <div className="card">
-          <div className="card-header"><span className="card-title">Available balance</span></div>
+          <div className="card-header">
+            <span className="card-title">Available virtual balance</span>
+          </div>
           <div className="card-body" style={{ textAlign: "center", padding: "28px 20px" }}>
             <div style={{ fontSize: "clamp(28px, 8vw, 42px)", fontWeight: 700, color: "var(--zerodha-blue)" }}>
-              ₹{funds.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+              ₹{fundsData.funds.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
             </div>
-            <p style={{ color: "var(--text-muted)", marginTop: 8, fontSize: 14 }}>Available for trading</p>
-            <div style={{ marginTop: 20, padding: 14, background: "var(--bg-secondary)", borderRadius: "var(--radius-sm)", fontSize: 13 }}>
+            <p style={{ color: "var(--text-muted)", marginTop: 8, fontSize: 14 }}>
+              Available for paper trading
+            </p>
+            <div
+              style={{
+                marginTop: 20,
+                padding: 14,
+                background: "var(--bg-secondary)",
+                borderRadius: "var(--radius-sm)",
+                fontSize: 13,
+              }}
+            >
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-                <span style={{ color: "var(--text-muted)" }}>Equity</span>
-                <span style={{ fontWeight: 600 }}>₹{funds.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span>
+                <span style={{ color: "var(--text-muted)" }}>Available cash</span>
+                <span style={{ fontWeight: 600 }}>
+                  ₹{fundsData.funds.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                </span>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                <span style={{ color: "var(--text-muted)" }}>Reserved in OPEN orders</span>
+                <span style={{ fontWeight: 600 }}>
+                  ₹{fundsData.reservedFunds.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                </span>
               </div>
               <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span style={{ color: "var(--text-muted)" }}>Commodity</span>
-                <span style={{ fontWeight: 600 }}>₹0.00</span>
+                <span style={{ color: "var(--text-muted)" }}>Total virtual cash</span>
+                <span style={{ fontWeight: 700 }}>
+                  ₹{fundsData.totalFunds.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                </span>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Add funds card */}
         <div className="card">
-          <div className="card-header"><span className="card-title">Add funds</span></div>
+          <div className="card-header">
+            <span className="card-title">Add virtual funds</span>
+          </div>
           <div className="card-body">
             {msg && (
               <div className={`alert alert-${msg.type}`} style={{ marginBottom: 14 }}>
@@ -71,31 +131,111 @@ export default function Funds() {
             )}
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
               {presets.map((p) => (
-                <button key={p} className="btn btn-outline btn-sm" onClick={() => setAmount(String(p))}>
+                <button
+                  type="button"
+                  key={p}
+                  className="btn btn-outline btn-sm"
+                  onClick={() => setAmount(String(p))}
+                >
                   ₹{p.toLocaleString("en-IN")}
                 </button>
               ))}
             </div>
             <form onSubmit={addFunds}>
               <div className="form-group">
-                <label>Enter amount (₹)</label>
+                <label htmlFor="funds-amount">Enter virtual amount (₹)</label>
                 <input
-                  type="number" className="form-control" placeholder="e.g. 10000"
-                  value={amount} onChange={(e) => setAmount(e.target.value)} min="1" step="1"
+                  id="funds-amount"
+                  type="number"
+                  className="form-control"
+                  placeholder="e.g. 10000"
+                  value={amount}
+                  onChange={(e) => setAmount(e.target.value)}
+                  min="1"
+                  step="0.01"
                 />
               </div>
-              <button className="btn btn-primary" style={{ width: "100%", justifyContent: "center" }} disabled={adding || !amount}>
-                {adding ? "Adding..." : "Add funds"}
+              <button
+                type="submit"
+                className="btn btn-primary"
+                style={{ width: "100%", justifyContent: "center" }}
+                disabled={adding || !amount}
+              >
+                {adding ? "Adding..." : "Add virtual funds"}
               </button>
             </form>
           </div>
         </div>
       </div>
 
-      {/* Info note */}
-      <div style={{ marginTop: 20, padding: "14px 18px", background: "#fff8e1", border: "1px solid #ffe082", borderRadius: "var(--radius-sm)", fontSize: 13, color: "#795548" }}>
+      <div
+        style={{
+          marginTop: 20,
+          marginBottom: 20,
+          padding: "14px 18px",
+          background: "#fff8e1",
+          border: "1px solid #ffe082",
+          borderRadius: "var(--radius-sm)",
+          fontSize: 13,
+          color: "#795548",
+        }}
+      >
         <i className="fa fa-info-circle" style={{ marginRight: 8 }} />
-        This is a paper trading platform. No real money is involved. Funds added here are virtual.
+        Educational simulator only. No real money, bank accounts, or payment gateways are involved.
+      </div>
+
+      <div className="card">
+        <div className="card-header">
+          <span className="card-title">Recent Ledger Activity ({ledger.length})</span>
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Type</th>
+                <th>Description</th>
+                <th>Amount</th>
+                <th>Balance After</th>
+              </tr>
+            </thead>
+            <tbody>
+              {ledger.length === 0 ? (
+                <tr>
+                  <td colSpan="5" style={{ textAlign: "center", padding: 24, color: "var(--text-muted)" }}>
+                    No ledger entries yet.
+                  </td>
+                </tr>
+              ) : (
+                ledger.map((e) => (
+                  <tr key={e._id}>
+                    <td style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+                      {new Date(e.createdAt).toLocaleDateString("en-IN")}{" "}
+                      {new Date(e.createdAt).toLocaleTimeString("en-IN", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </td>
+                    <td>
+                      <span className="tag">{e.type}</span>
+                    </td>
+                    <td style={{ fontSize: 13 }}>{e.description}</td>
+                    <td
+                      className={e.amount > 0 ? "gain" : e.amount < 0 ? "loss" : ""}
+                      style={{ fontWeight: 600, whiteSpace: "nowrap" }}
+                    >
+                      {e.amount > 0 ? "+" : e.amount < 0 ? "-" : ""}₹
+                      {Math.abs(e.amount).toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                    </td>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      ₹{Number(e.balanceAfter).toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

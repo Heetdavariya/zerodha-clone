@@ -1,118 +1,351 @@
-// frontend/src/dashboard/BuyActionWindow.jsx
-import { useState, useEffect, useContext } from "react";
+import { useState, useEffect, useRef } from "react";
 import api from "../utils/api";
 import StockSearch from "../components/StockSearch";
-import GeneralContext from "../context/GeneralContext";
+import useLivePrices from "../hooks/useLivePrices";
+import useMarketCatalogue from "../hooks/useMarketCatalogue";
 
-export default function BuyActionWindow({ stockName, onClose }) {
-  const [form, setForm]             = useState({ name: stockName || "", qty: 1, price: "", orderType: "MARKET", product: "CNC", exchange: "NSE" });
-  const [loading, setLoading]       = useState(false);
-  const [msg, setMsg]               = useState(null);
-  const [funds, setFunds]           = useState(0);
-  const [stockSelected, setStockSelected] = useState(!!stockName);
-  const { triggerRefresh }          = useContext(GeneralContext);
+function parseWholeQty(val) {
+  if (typeof val === "number") return Number.isInteger(val) && val >= 1 ? val : null;
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
+}
 
-  useEffect(() => { api.get("/dashboard/funds").then(({ data }) => setFunds(data.funds)); }, []);
+export default function BuyActionWindow({ stockName, initialProduct = "CNC", onClose }) {
+  const { prices } = useLivePrices();
+  const { instruments } = useMarketCatalogue();
 
-  const total = (parseFloat(form.qty) || 0) * (parseFloat(form.price) || 0);
+  const [form, setForm] = useState({
+    name: stockName || "",
+    qty: "1",
+    price: "",
+    orderType: "MARKET",
+    product: initialProduct === "MIS" ? "MIS" : "CNC",
+    exchange: "NSE",
+  });
+  const [loading, setLoading] = useState(false);
+  const [fundsLoading, setFundsLoading] = useState(true);
+  const [fundsError, setFundsError] = useState("");
+  const [msg, setMsg] = useState(null);
+  const [funds, setFunds] = useState(0);
+  const [stockSelected, setStockSelected] = useState(Boolean(stockName));
+
+  const closeTimerRef = useRef(null);
+  const submitControllerRef = useRef(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setFundsLoading(true);
+    setFundsError("");
+    api
+      .get("/dashboard/funds", { signal: controller.signal })
+      .then(({ data }) => setFunds(data.funds ?? 0))
+      .catch((err) => {
+        if (err.name !== "CanceledError" && err.code !== "ERR_CANCELED") {
+          setFundsError(err.response?.data?.message || "Could not load available funds.");
+        }
+      })
+      .finally(() => setFundsLoading(false));
+
+    return () => {
+      controller.abort();
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+      if (submitControllerRef.current) submitControllerRef.current.abort();
+    };
+  }, []);
+
+  const catalogueQuote = instruments.find((i) => i.symbol === form.name);
+  const liveQuote = form.name ? prices[form.name] || catalogueQuote : null;
+  const livePrice = liveQuote?.price ?? 0;
+
+  useEffect(() => {
+    if (form.orderType === "MARKET" && livePrice > 0) {
+      setForm((p) => ({ ...p, price: livePrice.toFixed(2) }));
+    }
+  }, [form.orderType, form.name, livePrice]);
+
+  const parsedQty = parseWholeQty(form.qty);
+  const effectivePrice =
+    form.orderType === "MARKET" ? livePrice : parseFloat(form.price) || 0;
+  const estimatedTotal = parsedQty && effectivePrice > 0 ? parsedQty * effectivePrice : 0;
 
   const handleStockSelect = (stock) => {
     if (stock) {
-      setForm((p) => ({ ...p, name: stock.symbol, price: stock.price.toString(), exchange: stock.exchange }));
+      const qPrice = prices[stock.symbol]?.price ?? stock.price ?? 0;
+      setForm((p) => ({
+        ...p,
+        name: stock.symbol,
+        price: qPrice > 0 ? Number(qPrice).toFixed(2) : "",
+        exchange: stock.primaryExchange || "NSE",
+      }));
       setStockSelected(true);
     } else {
       setForm((p) => ({ ...p, name: "", price: "" }));
       setStockSelected(false);
     }
+    setMsg(null);
+  };
+
+  const handleClose = (didTrade = false) => {
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    if (submitControllerRef.current) submitControllerRef.current.abort();
+    onClose(didTrade);
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!form.name || !stockSelected)   { setMsg({ type: "error", text: "Please select a valid stock from the list." }); return; }
-    if (!form.price || form.price <= 0) { setMsg({ type: "error", text: "Enter a valid price." }); return; }
-    if (!form.qty   || form.qty   <= 0) { setMsg({ type: "error", text: "Enter a valid quantity." }); return; }
-    setLoading(true); setMsg(null);
+    if (loading) return;
+    if (!form.name || !stockSelected) {
+      setMsg({ type: "error", text: "Please select a valid stock from the list." });
+      return;
+    }
+    if (!parsedQty) {
+      setMsg({ type: "error", text: "Quantity must be a whole integer (1 or more)." });
+      return;
+    }
+
+    const payload = {
+      name: form.name,
+      qty: parsedQty,
+      mode: "BUY",
+      orderType: form.orderType,
+      product: form.product,
+      exchange: form.exchange,
+    };
+
+    if (form.orderType === "LIMIT") {
+      const limitPrice = Number(form.price);
+      if (!Number.isFinite(limitPrice) || limitPrice <= 0) {
+        setMsg({ type: "error", text: "Enter a valid positive limit price." });
+        return;
+      }
+      payload.price = limitPrice;
+    }
+
+    setLoading(true);
+    setMsg(null);
+    const controller = new AbortController();
+    submitControllerRef.current = controller;
+    const idempotencyKey =
+      typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `ord_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+
     try {
-      const { data } = await api.post("/dashboard/orders", { ...form, mode: "BUY", qty: parseInt(form.qty), price: parseFloat(form.price) });
-      const action = "BUY";
-      const qty = parseInt(form.qty);
-      const price = parseFloat(form.price);
-      const totalAmt = (qty * price).toLocaleString("en-IN", { minimumFractionDigits: 2 });
-      setMsg({ type: "success", text: `✅ Bought ${qty} share${qty > 1 ? "s" : ""} of ${form.name} @ ₹${price} — ₹${totalAmt} debited.` });
-      triggerRefresh();
-      setTimeout(() => onClose(true), 2000); // show message for 2s before closing
+      const { data } = await api.post("/dashboard/orders", payload, {
+        signal: controller.signal,
+        headers: { "X-Idempotency-Key": idempotencyKey },
+      });
+      setMsg({ type: "success", text: data.message });
+      closeTimerRef.current = setTimeout(() => {
+        onClose(true);
+      }, 1500);
     } catch (err) {
+      if (err.name === "CanceledError" || err.code === "ERR_CANCELED") return;
       setMsg({ type: "error", text: err.response?.data?.message || "Order failed." });
-    } finally { setLoading(false); }
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
-    <>
-      <style>{`
-        .buy-window { width: 460px; }
-        @media (max-width: 480px) {
-          .buy-window { width: 100% !important; border-radius: 16px 16px 0 0 !important; }
-        }
-        @media (min-width: 481px) and (max-width: 768px) {
-          .buy-window { width: calc(100vw - 32px) !important; max-width: 460px !important; }
-        }
-      `}</style>
+    <div
+      className="action-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="buy-dialog-title"
+      onClick={(e) => e.target === e.currentTarget && handleClose(false)}
+    >
+      <div
+        className="action-window buy buy-window"
+        style={{
+          borderRadius: "16px 16px 0 0",
+          padding: 28,
+          background: "#fff",
+          boxShadow: "0 -4px 30px rgba(0,0,0,0.15)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: 16,
+          }}
+        >
+          <h3 id="buy-dialog-title" style={{ color: "var(--zerodha-blue)", margin: 0 }}>
+            Buy {form.name && <span style={{ fontWeight: 400, fontSize: 16 }}>— {form.name}</span>}
+          </h3>
+          <button
+            type="button"
+            aria-label="Close buy window"
+            onClick={() => handleClose(false)}
+            style={{
+              background: "none",
+              border: "none",
+              fontSize: 20,
+              cursor: "pointer",
+              color: "var(--text-muted)",
+            }}
+          >
+            ✕
+          </button>
+        </div>
 
-      <div className="action-overlay" onClick={(e) => e.target === e.currentTarget && onClose()}>
-        <div className="action-window buy buy-window" style={{ borderRadius: "16px 16px 0 0", padding: 28, background: "#fff", boxShadow: "0 -4px 30px rgba(0,0,0,0.15)" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-            <h3 style={{ color: "var(--zerodha-blue)", margin: 0 }}>
-              Buy {form.name && <span style={{ fontWeight: 400, fontSize: 16 }}>— {form.name}</span>}
-            </h3>
-            <button onClick={() => onClose()} style={{ background: "none", border: "none", fontSize: 20, cursor: "pointer", color: "var(--text-muted)" }}>✕</button>
+        <div
+          style={{
+            background: "#f0f6ff",
+            border: "1px solid #bfdbfe",
+            borderRadius: "var(--radius-sm)",
+            padding: "8px 12px",
+            marginBottom: 14,
+            fontSize: 12,
+            color: "#1e40af",
+          }}
+        >
+          Simulated paper trade ·{" "}
+          {form.orderType === "MARKET"
+            ? "MARKET orders fill immediately at the server simulated price."
+            : "LIMIT orders execute immediately if marketable or stay OPEN until price reaches your limit."}
+        </div>
+
+        {fundsError && (
+          <div className="alert alert-error" style={{ marginBottom: 12 }}>
+            <i className="fa fa-exclamation-circle" /> {fundsError}
+          </div>
+        )}
+
+        {msg && (
+          <div className={`alert alert-${msg.type}`} style={{ marginBottom: 14 }}>
+            <i className={`fa fa-${msg.type === "success" ? "check-circle" : "exclamation-circle"}`} />
+            {msg.text}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit}>
+          <div className="form-group">
+            <label htmlFor="buy-stock-search">
+              Search stock{" "}
+              <span style={{ color: "var(--text-muted)", fontWeight: 400, fontSize: 12 }}>
+                (canonical simulated instruments)
+              </span>
+            </label>
+            <StockSearch
+              value={form.name}
+              onChange={handleStockSelect}
+              placeholder="e.g. INFY, TCS, RELIANCE..."
+              disabled={Boolean(stockName) || loading}
+            />
           </div>
 
-          {msg && (
-            <div className={`alert alert-${msg.type}`} style={{ marginBottom: 14 }}>
-              <i className={`fa fa-${msg.type === "success" ? "check-circle" : "exclamation-circle"}`} />
-              {msg.text}
-            </div>
-          )}
-
-          <form onSubmit={handleSubmit}>
+          <div className="action-form-row">
             <div className="form-group">
-              <label>Search stock <span style={{ color: "var(--text-muted)", fontWeight: 400, fontSize: 12 }}>(type to search NSE stocks)</span></label>
-              <StockSearch value={form.name} onChange={handleStockSelect} placeholder="e.g. INFY, TCS, RELIANCE..." disabled={!!stockName} />
+              <label htmlFor="buy-order-type">Order type</label>
+              <select
+                id="buy-order-type"
+                className="form-control"
+                value={form.orderType}
+                disabled={loading}
+                onChange={(e) => {
+                  const nextType = e.target.value;
+                  setForm((p) => ({
+                    ...p,
+                    orderType: nextType,
+                    price: nextType === "MARKET" && livePrice > 0 ? livePrice.toFixed(2) : p.price,
+                  }));
+                }}
+              >
+                <option value="MARKET">MARKET</option>
+                <option value="LIMIT">LIMIT</option>
+              </select>
             </div>
-            <div className="action-form-row">
-              <div className="form-group">
-                <label>Order type</label>
-                <select className="form-control" value={form.orderType} onChange={(e) => setForm((p) => ({ ...p, orderType: e.target.value }))}>
-                  <option>MARKET</option><option>LIMIT</option><option>SL</option>
-                </select>
-              </div>
-              <div className="form-group">
-                <label>Product</label>
-                <select className="form-control" value={form.product} onChange={(e) => setForm((p) => ({ ...p, product: e.target.value }))}>
-                  <option>CNC</option><option>MIS</option><option>NRML</option>
-                </select>
-              </div>
+            <div className="form-group">
+              <label htmlFor="buy-product">Product</label>
+              <select
+                id="buy-product"
+                className="form-control"
+                value={form.product}
+                disabled={loading}
+                onChange={(e) => setForm((p) => ({ ...p, product: e.target.value }))}
+              >
+                <option value="CNC">CNC (Delivery)</option>
+                <option value="MIS">MIS (Intraday)</option>
+              </select>
             </div>
-            <div className="action-form-row">
-              <div className="form-group">
-                <label>Quantity</label>
-                <input type="number" className="form-control" min="1" value={form.qty} onChange={(e) => setForm((p) => ({ ...p, qty: e.target.value }))} />
-              </div>
-              <div className="form-group">
-                <label>Price (₹)</label>
-                <input type="number" className="form-control" min="0.01" step="0.01" placeholder="0.00" value={form.price} onChange={(e) => setForm((p) => ({ ...p, price: e.target.value }))} />
-              </div>
+            <div className="form-group">
+              <label htmlFor="buy-exchange">Exchange</label>
+              <select
+                id="buy-exchange"
+                className="form-control"
+                value={form.exchange}
+                disabled={loading}
+                onChange={(e) => setForm((p) => ({ ...p, exchange: e.target.value }))}
+              >
+                <option value="NSE">NSE</option>
+                <option value="BSE">BSE</option>
+              </select>
             </div>
-            <div className="action-summary">
-              <div className="row"><span>Available funds</span><span style={{ color: "var(--zerodha-green)", fontWeight: 600 }}>₹{funds.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</span></div>
-              <div className="row" style={{ marginTop: 8 }}><span>Estimated total</span><strong>₹{total.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</strong></div>
+          </div>
+
+          <div className="action-form-row">
+            <div className="form-group">
+              <label htmlFor="buy-qty">Quantity (whole shares)</label>
+              <input
+                id="buy-qty"
+                type="number"
+                className="form-control"
+                min="1"
+                step="1"
+                value={form.qty}
+                disabled={loading}
+                onChange={(e) => setForm((p) => ({ ...p, qty: e.target.value }))}
+              />
             </div>
-            <button className="btn btn-primary" style={{ width: "100%", justifyContent: "center", padding: 13 }} disabled={loading || !stockSelected}>
-              {loading ? "Placing order..." : `Buy ${form.name || "stock"}`}
-            </button>
-          </form>
-        </div>
+            <div className="form-group">
+              <label htmlFor="buy-price">
+                {form.orderType === "MARKET" ? "Simulated Market Price (₹)" : "Limit Price (₹)"}
+              </label>
+              <input
+                id="buy-price"
+                type="number"
+                className="form-control"
+                min="0.01"
+                step="0.01"
+                placeholder="0.00"
+                value={form.orderType === "MARKET" ? (livePrice > 0 ? livePrice.toFixed(2) : "") : form.price}
+                readOnly={form.orderType === "MARKET"}
+                disabled={loading}
+                style={form.orderType === "MARKET" ? { background: "#f8fafc", color: "#475569" } : undefined}
+                onChange={(e) => setForm((p) => ({ ...p, price: e.target.value }))}
+              />
+            </div>
+          </div>
+
+          <div className="action-summary">
+            <div className="row">
+              <span>Available virtual funds</span>
+              <span style={{ color: "var(--zerodha-green)", fontWeight: 600 }}>
+                {fundsLoading ? "Loading…" : `₹${funds.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`}
+              </span>
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <span>{form.orderType === "LIMIT" ? "Margin reserved / max total" : "Estimated order value"}</span>
+              <strong>₹{estimatedTotal.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</strong>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="btn btn-primary"
+            style={{ width: "100%", justifyContent: "center", padding: 13 }}
+            disabled={loading || !stockSelected || !parsedQty}
+          >
+            {loading ? "Placing order..." : `Buy ${form.name || "stock"}`}
+          </button>
+        </form>
       </div>
-    </>
+    </div>
   );
 }

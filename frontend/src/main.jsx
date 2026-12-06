@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { GeneralProvider } from "./context/GeneralContext";
+import ErrorBoundary from "./components/ErrorBoundary";
 
 import Navbar from "./landing_page/Navbar";
 import Footer from "./landing_page/Footer";
@@ -23,14 +24,26 @@ import "./index.css";
 
 const ProtectedRoute = ({ children }) => {
   const { user, loading } = useAuth();
-  if (loading) return <div className="page-loader"><div className="spinner"></div></div>;
+  if (loading) {
+    return (
+      <div className="page-loader">
+        <div className="spinner" />
+      </div>
+    );
+  }
   if (!user) return <Navigate to="/login" replace />;
   return children;
 };
 
 const AdminRoute = ({ children }) => {
   const { user, loading } = useAuth();
-  if (loading) return <div className="page-loader"><div className="spinner"></div></div>;
+  if (loading) {
+    return (
+      <div className="page-loader">
+        <div className="spinner" />
+      </div>
+    );
+  }
   if (!user) return <Navigate to="/login" replace />;
   if (user.role !== "admin") return <Navigate to="/dashboard" replace />;
   return children;
@@ -38,17 +51,27 @@ const AdminRoute = ({ children }) => {
 
 const PublicRoute = ({ children }) => {
   const { user, loading } = useAuth();
-  if (loading) return null;
+  if (loading) {
+    return (
+      <div className="page-loader">
+        <div className="spinner" />
+      </div>
+    );
+  }
   if (user) return <Navigate to={user.role === "admin" ? "/admin" : "/dashboard"} replace />;
   return children;
 };
 
 const LandingLayout = ({ children }) => (
-  <><Navbar />{children}<Footer /></>
+  <>
+    <Navbar />
+    {children}
+    <Footer />
+  </>
 );
 
-const App = () => (
-  <BrowserRouter>
+export function AppRoutes() {
+  return (
     <Routes>
       <Route path="/" element={<LandingLayout><HomePage /></LandingLayout>} />
       <Route path="/about" element={<LandingLayout><AboutPage /></LandingLayout>} />
@@ -57,11 +80,16 @@ const App = () => (
       <Route path="/support" element={<LandingLayout><SupportPage /></LandingLayout>} />
       <Route path="/signup" element={<PublicRoute><Signup /></PublicRoute>} />
       <Route path="/login" element={<PublicRoute><Login /></PublicRoute>} />
-      <Route path="/dashboard/*" element={
-        <ProtectedRoute>
-          <GeneralProvider><Dashboard /></GeneralProvider>
-        </ProtectedRoute>
-      } />
+      <Route
+        path="/dashboard/*"
+        element={
+          <ProtectedRoute>
+            <GeneralProvider>
+              <Dashboard />
+            </GeneralProvider>
+          </ProtectedRoute>
+        }
+      />
       <Route path="/admin" element={<AdminRoute><AdminLayout /></AdminRoute>}>
         <Route index element={<AdminDashboard />} />
         <Route path="users" element={<AdminUsers />} />
@@ -70,11 +98,20 @@ const App = () => (
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>
-  </BrowserRouter>
-);
+  );
+}
 
-createRoot(document.getElementById("root")).render(
-  <StrictMode>
-    <AuthProvider><App /></AuthProvider>
-  </StrictMode>
-);
+const rootElement = document.getElementById("root");
+if (rootElement) {
+  createRoot(rootElement).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <AuthProvider>
+          <BrowserRouter>
+            <AppRoutes />
+          </BrowserRouter>
+        </AuthProvider>
+      </ErrorBoundary>
+    </StrictMode>
+  );
+}
