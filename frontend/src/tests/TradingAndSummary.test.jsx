@@ -255,4 +255,38 @@ describe("Summary, SellActionWindow, Markets & AIChatbot", () => {
     const key2 = postSpy.mock.calls[1][2]?.headers?.["X-Idempotency-Key"];
     expect(key2).toBe(key1);
   });
+
+  it("AIChatbot falls back to built-in simulator assistant when Gemini key is not configured", async () => {
+    vi.spyOn(api, "get").mockImplementation((url) => {
+      if (url === "/ai/status") {
+        return Promise.resolve({ data: { configured: false, provider: null, disclosure: "" } });
+      }
+      if (url === "/dashboard/summary") {
+        return Promise.resolve({
+          data: {
+            funds: 54690,
+            reservedFunds: 0,
+            investedValue: 397.39,
+            currentValue: 8882.57,
+            totalEquity: 63572.57,
+            totalPnl: 8485.18,
+            totalPnlPercent: "2135.23",
+            holdings: [{ name: "ADANIENT", qty: 3, avg: 100, price: 2554.53 }],
+            positions: [{ name: "INFY", product: "MIS", qty: 1, avg: 1600, price: 1500 }],
+            recentOrders: [],
+          },
+        });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    render(<AIChatbot />);
+    fireEvent.click(screen.getByRole("button", { name: /Open PaperKite AI Assistant/i }));
+
+    expect(await screen.findByText(/Built-in simulator assistant/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Which of my holdings are in a loss/i }));
+
+    expect(await screen.findByText(/INFY/i)).toBeInTheDocument();
+    expect(screen.getByText(/currently in a loss/i)).toBeInTheDocument();
+  });
 });

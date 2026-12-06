@@ -68,6 +68,131 @@ const INITIAL_MESSAGE = {
 
 const MAX_STORED_MESSAGES = 24;
 
+function formatRupees(value) {
+  return `₹${Number(value || 0).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function buildLocalPortfolioReply(question, summary) {
+  const q = question.toLowerCase();
+  const holdings = Array.isArray(summary?.holdings) ? summary.holdings : [];
+  const positions = Array.isArray(summary?.positions) ? summary.positions : [];
+  const recentOrders = Array.isArray(summary?.recentOrders) ? summary.recentOrders : [];
+
+  const allEntries = [
+    ...holdings.map((h) => ({ ...h, product: "CNC", kind: "Holding" })),
+    ...positions.map((p) => ({ ...p, product: p.product || "MIS", kind: "Position" })),
+  ].map((item) => {
+    const qty = Number(item.qty || 0);
+    const avg = Number(item.avg || 0);
+    const price = Number(item.price ?? avg);
+    const invested = qty * avg;
+    const current = qty * price;
+    const pnl = current - invested;
+    const pnlPct = invested > 0 ? (pnl / invested) * 100 : 0;
+    return { ...item, qty, avg, price, invested, current, pnl, pnlPct };
+  });
+
+  if (q.includes("limit") && q.includes("market")) {
+    return [
+      "**MARKET vs LIMIT Orders in PaperKite:**",
+      "- **MARKET order:** Executes immediately at the current server-simulated market price (LTP). Client-supplied prices are ignored.",
+      "- **LIMIT order (BUY):** Executes immediately if your limit price is at or above the current simulated price; otherwise stays **OPEN** with funds reserved until a tick drops to or below your limit.",
+      "- **LIMIT order (SELL):** Executes immediately if your limit price is at or below the current simulated price; otherwise stays **OPEN** with shares reserved until a tick rises to or above your limit.",
+      "- **Product isolation:** `CNC` trades manage delivery **Holdings**, while `MIS` trades manage intraday **Positions** — selling never crosses products.",
+    ].join("\n");
+  }
+
+  if (q.includes("loss") || q.includes("losing") || q.includes("red") || q.includes("down")) {
+    const losers = allEntries.filter((e) => e.pnl < -0.005).sort((a, b) => a.pnl - b.pnl);
+    if (losers.length === 0) {
+      return allEntries.length === 0
+        ? "You currently have **no open CNC holdings or MIS positions**, so none are in a loss. Visit **Markets** to place a simulated trade."
+        : "Good news — **none of your current holdings or positions are in a loss** right now based on live simulated quotes.";
+    }
+    return [
+      `**Holdings / Positions currently in a loss (${losers.length}):**`,
+      ...losers.map(
+        (e) =>
+          `- **${e.name}** (${e.product}, ${e.qty} sh): Avg ${formatRupees(e.avg)} vs LTP ${formatRupees(e.price)} -> **${formatRupees(e.pnl)}** (${e.pnlPct.toFixed(2)}%)`
+      ),
+      "",
+      "Note: These are unrealized simulated P&L figures updated from live ticks.",
+    ].join("\n");
+  }
+
+  if (q.includes("biggest") || q.includes("largest") || q.includes("top")) {
+    if (allEntries.length === 0) {
+      return "You don't have any active **Holdings** or **Positions** yet. Once you buy shares from **Markets**, I can break down your largest exposure.";
+    }
+    const biggest = [...allEntries].sort((a, b) => b.current - a.current)[0];
+    const equity = Number(summary?.totalEquity || 0);
+    const weight = equity > 0 ? ((biggest.current / equity) * 100).toFixed(1) : "0.0";
+    const sign = biggest.pnl >= 0 ? "+" : "";
+    return [
+      `**Biggest Holding / Position:** **${biggest.name}** (${biggest.product} · ${biggest.kind})`,
+      `- **Quantity:** ${biggest.qty} shares`,
+      `- **Average Cost:** ${formatRupees(biggest.avg)} (Invested ${formatRupees(biggest.invested)})`,
+      `- **Simulated LTP:** ${formatRupees(biggest.price)} (Current Value ${formatRupees(biggest.current)})`,
+      `- **Portfolio Share:** ${weight}% of Total Equity`,
+      `- **Unrealized P&L:** ${sign}${formatRupees(biggest.pnl)} (${sign}${biggest.pnlPct.toFixed(2)}%)`,
+    ].join("\n");
+  }
+
+  if (q.includes("order") || q.includes("recent")) {
+    if (recentOrders.length === 0) {
+      return "You haven't placed any simulated orders yet. Open **Markets** or your **Watchlist** to place a `MARKET` or `LIMIT` order.";
+    }
+    return [
+      `**Recent Simulated Orders (${recentOrders.length}):**`,
+      ...recentOrders.map(
+        (o) =>
+          `- **${o.mode} ${o.qty} ${o.name}** (${o.product}, ${o.orderType}) @ ${formatRupees(o.price)} — **${o.status}**`
+      ),
+    ].join("\n");
+  }
+
+  if (q.includes("fund") || q.includes("cash") || q.includes("balance") || q.includes("money")) {
+    return [
+      "**Simulated Funds Summary:**",
+      `- **Available Virtual Cash:** ${formatRupees(summary?.funds)}`,
+      `- **Reserved in Open Buy Orders:** ${formatRupees(summary?.reservedFunds)}`,
+      `- **Total Simulated Equity (Cash + Holdings/Positions):** ${formatRupees(summary?.totalEquity)}`,
+      "",
+      "You can add virtual INR anytime on the **Funds** page.",
+    ].join("\n");
+  }
+
+  const pnl = Number(summary?.totalPnl || 0);
+  const pnlSign = pnl >= 0 ? "+" : "";
+  const lines = [
+    "**Simulated Portfolio Overview (Built-in Assistant):**",
+    `- **Available Virtual Cash:** ${formatRupees(summary?.funds)}${Number(summary?.reservedFunds || 0) > 0 ? ` (Reserved: ${formatRupees(summary.reservedFunds)})` : ""}`,
+    `- **Invested Value:** ${formatRupees(summary?.investedValue)}`,
+    `- **Current Simulated Value:** ${formatRupees(summary?.currentValue)}`,
+    `- **Total Simulated Equity:** ${formatRupees(summary?.totalEquity)}`,
+    `- **Unrealized P&L:** ${pnlSign}${formatRupees(pnl)} (${pnlSign}${Number(summary?.totalPnlPercent || 0).toFixed(2)}%)`,
+    `- **Active Positions:** ${holdings.length} CNC holding(s), ${positions.length} MIS position(s)`,
+  ];
+
+  if (allEntries.length > 0) {
+    const top = [...allEntries].sort((a, b) => b.current - a.current).slice(0, 3);
+    lines.push("", "**Top Holdings / Positions:**");
+    top.forEach((e) => {
+      const s = e.pnl >= 0 ? "+" : "";
+      lines.push(`- **${e.name}** (${e.product}, ${e.qty} sh): ${formatRupees(e.current)} (${s}${e.pnlPct.toFixed(2)}%)`);
+    });
+  }
+
+  lines.push(
+    "",
+    "_Tip: Ask about holdings in a loss, biggest position, funds, recent orders, or `LIMIT` vs `MARKET` orders. Configure `GEMINI_API_KEY` on the backend to enable full Gemini LLM responses._"
+  );
+  return lines.join("\n");
+}
+
 export default function AIChatbot() {
   const [isOpen, setIsOpen] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
@@ -117,7 +242,8 @@ export default function AIChatbot() {
   const sendMessage = useCallback(
     async (text) => {
       const msg = (text ?? input).trim();
-      if (!msg || loading || !aiStatus.configured || !consentAccepted) return;
+      if (!msg || loading || !aiStatus.checked) return;
+      if (aiStatus.configured && !consentAccepted) return;
 
       setInput("");
       setError("");
@@ -137,19 +263,29 @@ export default function AIChatbot() {
       abortControllerRef.current = controller;
 
       try {
-        const { data } = await api.post(
-          "/ai/chat",
-          {
-            message: msg,
-            history: historyPayload,
-            consentAccepted: true,
-          },
-          { signal: controller.signal, timeout: 20000 }
-        );
+        let replyText = "";
+        if (aiStatus.configured) {
+          const { data } = await api.post(
+            "/ai/chat",
+            {
+              message: msg,
+              history: historyPayload,
+              consentAccepted: true,
+            },
+            { signal: controller.signal, timeout: 20000 }
+          );
+          replyText = data.reply;
+        } else {
+          const { data } = await api.get("/dashboard/summary", {
+            signal: controller.signal,
+            timeout: 15000,
+          });
+          replyText = buildLocalPortfolioReply(msg, data);
+        }
 
         if (epochRef.current !== requestEpoch) return;
         setMessages((prev) =>
-          [...prev, { role: "assistant", content: data.reply, time: Date.now() }].slice(
+          [...prev, { role: "assistant", content: replyText, time: Date.now() }].slice(
             -MAX_STORED_MESSAGES
           )
         );
@@ -163,7 +299,7 @@ export default function AIChatbot() {
         }
       }
     },
-    [input, loading, aiStatus.configured, consentAccepted, messages]
+    [input, loading, aiStatus.checked, aiStatus.configured, consentAccepted, messages]
   );
 
   const clearChat = () => {
@@ -249,7 +385,9 @@ export default function AIChatbot() {
             <div>
               <div style={{ fontWeight: 700, fontSize: 15 }}>PaperKite AI</div>
               <div style={{ fontSize: 11, opacity: 0.8 }}>
-                {aiStatus.configured ? "Educational simulator assistant" : "Not configured"}
+                {aiStatus.configured
+                  ? "Educational Gemini assistant"
+                  : "Built-in simulator assistant"}
               </div>
             </div>
             <div style={{ display: "flex", gap: 6 }}>
@@ -310,14 +448,7 @@ export default function AIChatbot() {
                 <div style={{ padding: 24, textAlign: "center", fontSize: 13, color: "var(--text-muted)" }}>
                   Checking AI availability...
                 </div>
-              ) : !aiStatus.configured ? (
-                <div style={{ padding: 24, fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-                  <strong>AI assistant unavailable</strong>
-                  <p style={{ marginTop: 8 }}>
-                    No Gemini API key is configured on the server. All paper-trading, portfolio, and market features continue to work normally without AI.
-                  </p>
-                </div>
-              ) : !consentAccepted ? (
+              ) : aiStatus.configured && !consentAccepted ? (
                 <div style={{ padding: 20, fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
                   <div style={{ fontWeight: 700, color: "var(--text-primary)", marginBottom: 8 }}>
                     Data Sharing Disclosure
