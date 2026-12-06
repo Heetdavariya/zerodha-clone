@@ -289,4 +289,37 @@ describe("Summary, SellActionWindow, Markets & AIChatbot", () => {
     expect(await screen.findByText(/INFY/i)).toBeInTheDocument();
     expect(screen.getByText(/currently in a loss/i)).toBeInTheDocument();
   });
+
+  it("AIChatbot truncates oversized prior assistant replies in historyPayload to avoid 1500-char rejection", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({
+      data: {
+        configured: true,
+        disclosure: "Sends simulated portfolio to Google Gemini.",
+      },
+    });
+
+    const longReply = "A".repeat(2200);
+    const postSpy = vi
+      .spyOn(api, "post")
+      .mockResolvedValueOnce({ data: { reply: longReply } })
+      .mockResolvedValueOnce({ data: { reply: "Follow-up reply ok" } });
+
+    render(<AIChatbot />);
+    fireEvent.click(screen.getByRole("button", { name: /Open PaperKite AI Assistant/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /I understand, continue to AI chat/i }));
+
+    const input = await screen.findByPlaceholderText(/Ask about your simulated portfolio/i);
+    fireEvent.change(input, { target: { value: "First question" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/i }));
+
+    expect(await screen.findByText(longReply)).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "hii bro" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/i }));
+
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(2));
+    const sentHistory = postSpy.mock.calls[1][1].history;
+    const assistantEntry = sentHistory.find((item) => item.role === "assistant");
+    expect(assistantEntry.content.length).toBeLessThanOrEqual(1400);
+  });
 });

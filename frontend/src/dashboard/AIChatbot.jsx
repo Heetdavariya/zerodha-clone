@@ -253,7 +253,15 @@ export default function AIChatbot() {
       const historyPayload = messages
         .slice(1)
         .slice(-8)
-        .map((m) => ({ role: m.role, content: m.content }));
+        .map((m) => {
+          const textContent = String(m.content || "").trim();
+          return {
+            role: m.role,
+            content:
+              textContent.length > 1400 ? `${textContent.slice(0, 1397)}...` : textContent,
+          };
+        })
+        .filter((m) => m.content.length > 0);
 
       setMessages((prev) => [...prev, userMsg].slice(-MAX_STORED_MESSAGES));
       setLoading(true);

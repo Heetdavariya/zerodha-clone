@@ -13,7 +13,7 @@ const router = express.Router();
 
 const MAX_MESSAGE_CHARS = 1000;
 const MAX_HISTORY_ITEMS = 10;
-const MAX_HISTORY_ITEM_CHARS = 1500;
+const MAX_HISTORY_ITEM_CHARS = 4000;
 const AI_TIMEOUT_MS = 15_000;
 
 function validateHistory(rawHistory) {
