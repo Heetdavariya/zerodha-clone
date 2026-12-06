@@ -60,6 +60,7 @@ function createApp({ allowedOrigins = [] } = {}) {
 
   // Routes
   app.use("/api/auth", require("./routes/auth"));
+  app.use("/api/market", require("./routes/market"));
   app.use("/api/dashboard", require("./routes/dashboard"));
   app.use("/api/admin", require("./routes/admin"));
   app.use("/api/ai", require("./routes/ai"));

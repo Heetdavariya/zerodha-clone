@@ -127,6 +127,8 @@ router.post("/login", authLimiter, async (req, res, next) => {
 router.post("/logout", verifyToken, async (req, res, next) => {
   try {
     await User.findByIdAndUpdate(req.user._id, { $inc: { tokenVersion: 1 } });
+    const disconnect = req.app.get("disconnectUserSockets");
+    if (typeof disconnect === "function") disconnect(req.user._id);
     return res.json({ message: "Logged out successfully." });
   } catch (err) {
     return next(err);
@@ -216,6 +218,9 @@ router.put("/change-password", verifyToken, passwordChangeLimiter, async (req, r
     user.password = await bcrypt.hash(newPwRes.value, 12);
     user.tokenVersion = (user.tokenVersion ?? 0) + 1;
     await user.save();
+
+    const disconnect = req.app.get("disconnectUserSockets");
+    if (typeof disconnect === "function") disconnect(req.user._id);
 
     const token = generateToken(user);
     return res.json({
